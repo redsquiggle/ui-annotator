@@ -17,8 +17,8 @@ Upload `ui-annotator.zip` (generated at the repository root with `manifest.json`
   `Grab page elements with a note, then copy a prompt with element details and DOM locators for a coding agent.`
 - **Category:** `Developer Tools`
 - **Language:** `English`
-- **Homepage URL:** `https://github.com/treyhoover/ui-annotator`
-- **Support URL:** `https://github.com/treyhoover/ui-annotator/issues`
+- **Homepage URL:** `https://github.com/redsquiggle/ui-annotator`
+- **Support URL:** `https://github.com/redsquiggle/ui-annotator/issues`
 - **Detailed description:**
 
 ```text
@@ -77,4 +77,4 @@ All images are 24-bit RGB PNGs (no alpha channel), ready for direct upload:
 
 - **Data collection:** Do not select any collected data types — UI Annotator never transmits user data off the device.
 - **Certifications:** Check all three Chrome Web Store limited-use disclosures (no sale to third parties, no use unrelated to the single purpose, no creditworthiness/lending use).
-- **Privacy Policy URL:** `https://github.com/treyhoover/ui-annotator/blob/main/PRIVACY.md`
+- **Privacy Policy URL:** `https://github.com/redsquiggle/ui-annotator/blob/main/PRIVACY.md`

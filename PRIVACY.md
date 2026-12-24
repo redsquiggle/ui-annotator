@@ -21,4 +21,4 @@ When you actively use UI Annotator, the extension reads only the information nee
 
 ## Contact
 
-Questions or privacy requests can be opened on GitHub: https://github.com/treyhoover/ui-annotator/issues
+Questions or privacy requests can be opened on GitHub: https://github.com/redsquiggle/ui-annotator/issues
