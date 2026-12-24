@@ -1,0 +1,235 @@
+import type { ElementSummary, GrabRequest, LocatorHop, Rect } from "../grab/grab.models.ts";
+
+/*
+ * Same-origin frames and shadow roots are walked from the top frame's content script, so one
+ * overlay covers them all. Nodes may come from other realms: compare names, not `instanceof`.
+ */
+
+const XHTML = "http://www.w3.org/1999/xhtml";
+
+const isFrame = (element: Element) => element.localName === "iframe" || element.localName === "frame";
+
+const frameDocument = (element: Element) =>
+  isFrame(element) ? (element as HTMLIFrameElement).contentDocument : null;
+
+// Reaches closed shadow roots too.
+const shadowOf = (element: Element) =>
+  element.namespaceURI === XHTML ? chrome.dom.openOrClosedShadowRoot(element as HTMLElement) : null;
+
+const isShadowRoot = (node: Node): node is ShadowRoot => "host" in node && node.nodeType === 11;
+
+const frameOf = (document: Document) => document.defaultView?.frameElement ?? null;
+
+/** The element hosting `element`'s shadow root or frame document, if any. */
+const hostOf = (element: Element) => {
+  const root = element.getRootNode();
+  return isShadowRoot(root) ? root.host : frameOf(element.ownerDocument);
+};
+
+// A frame's content box in its parent's viewport, where the frame's own viewport starts.
+const frameOrigin = (frame: Element) => {
+  const rect = frame.getBoundingClientRect();
+  const style = getComputedStyle(frame);
+  return {
+    x: rect.left + frame.clientLeft + Number.parseFloat(style.paddingLeft),
+    y: rect.top + frame.clientTop + Number.parseFloat(style.paddingTop),
+  };
+};
+
+/** The deepest element at a top-viewport point, through same-origin frames and shadow roots. */
+export const deepestAt = (x: number, y: number) => {
+  let root: Document | ShadowRoot = document;
+  let origin = { x: 0, y: 0 };
+  let found: Element | undefined;
+  for (let hop = 0; hop < 32; hop++) {
+    const element: Element | null = root.elementFromPoint(x - origin.x, y - origin.y);
+    if (!element || element === found) break;
+    found = element;
+    const shadow = shadowOf(element);
+    const inner = frameDocument(element);
+    if (shadow) root = shadow;
+    else if (inner) {
+      const offset = frameOrigin(element);
+      origin = { x: origin.x + offset.x, y: origin.y + offset.y };
+      root = inner;
+    } else break;
+  }
+  return found;
+};
+
+const intersect = (a: Rect, b: Rect): Rect => {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(a.x + a.width, b.x + b.width) - x),
+    height: Math.max(0, Math.min(a.y + a.height, b.y + b.height) - y),
+  };
+};
+
+const viewportOf = (document: Document): Rect => ({
+  x: 0,
+  y: 0,
+  width: document.defaultView?.innerWidth ?? 0,
+  height: document.defaultView?.innerHeight ?? 0,
+});
+
+/** Selection bounds in top-level CSS pixels, restricted to each enclosing viewport. */
+export const geometry = (element: Element) => {
+  const box = element.getBoundingClientRect();
+  const full: Rect = { x: box.left, y: box.top, width: box.width, height: box.height };
+  let visible = intersect(full, viewportOf(element.ownerDocument));
+  for (let frame = frameOf(element.ownerDocument); frame; frame = frameOf(frame.ownerDocument)) {
+    const { x, y } = frameOrigin(frame);
+    visible = intersect({ ...visible, x: visible.x + x, y: visible.y + y }, viewportOf(frame.ownerDocument));
+  }
+  return visible;
+};
+
+/** Top, right, bottom, left widths in CSS pixels. */
+export type Edges = readonly [number, number, number, number];
+export type BoxModel = { readonly margin: Edges; readonly border: Edges; readonly padding: Edges };
+
+// Negative margins count as zero: a ring cannot be narrower than nothing.
+export const boxModel = (element: Element): BoxModel => {
+  const style = (element.ownerDocument.defaultView ?? window).getComputedStyle(element);
+  const edges = (name: (side: string) => string): Edges => {
+    const width = (side: string) => Math.max(0, Number.parseFloat(style.getPropertyValue(name(side))) || 0);
+    return [width("top"), width("right"), width("bottom"), width("left")];
+  };
+  return {
+    margin: edges((side) => `margin-${side}`),
+    border: edges((side) => `border-${side}-width`),
+    padding: edges((side) => `padding-${side}`),
+  };
+};
+
+const xpathIn = (element: Element) => {
+  const steps: Array<string> = [];
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    const siblings = Array.from(node.parentNode?.children ?? [node]);
+    const same = siblings.filter((sibling) => sibling.localName === node?.localName);
+    const step =
+      node.namespaceURI === XHTML ? node.localName : `*[local-name()="${node.localName}"]`;
+    steps.unshift(`${step}[${same.indexOf(node) + 1}]`);
+  }
+  return `/${steps.join("/")}`;
+};
+
+/** XPath hops from the top document to `element`, and the frame/shadow hosts between them. */
+export const locate = (element: Element) => {
+  const hops: Array<LocatorHop> = [];
+  const hosts: Array<Element> = [];
+  for (let node: Element | null = element; node; ) {
+    const root = node.getRootNode();
+    const host = hostOf(node);
+    const kind = isShadowRoot(root) ? "shadow-root" : host ? "frame" : "document";
+    hops.unshift({ root: kind, xpath: xpathIn(node) });
+    if (host) hosts.push(host);
+    node = host;
+  }
+  return { hops, hosts };
+};
+
+const formFields: Record<string, true> = { input: true, textarea: true, select: true, option: true };
+
+export const summarize = (element: Element): ElementSummary => {
+  const text =
+    !formFields[element.localName] && "innerText" in element
+      ? String(element.innerText).replace(/\s+/g, " ").trim().slice(0, 120)
+      : "";
+  return {
+    tag: element.localName.slice(0, 100),
+    id: element.id ? element.id.slice(0, 200) : undefined,
+    classes: Array.from(element.classList)
+      .slice(0, 6)
+      .map((name) => name.slice(0, 200)),
+    role: element.getAttribute("role")?.slice(0, 100) ?? undefined,
+    label: element.getAttribute("aria-label")?.slice(0, 200) ?? undefined,
+    text: text || undefined,
+  };
+};
+
+/** Keyboard picking moves through the composed tree, skipping the extension's own host. */
+export const step = (element: Element, key: string, skip: Element): Element | null => {
+  const inner = frameDocument(element);
+  const moves: Record<string, () => Element | null> = {
+    ArrowUp: () => element.parentElement ?? hostOf(element),
+    ArrowDown: () =>
+      shadowOf(element)?.firstElementChild ??
+      (inner ? (inner.body ?? inner.documentElement) : element.firstElementChild),
+    ArrowLeft: () => element.previousElementSibling,
+    ArrowRight: () => element.nextElementSibling,
+  };
+  const target = moves[key]?.() ?? null;
+  if (target !== skip) return target;
+  return key === "ArrowLeft" ? skip.previousElementSibling : skip.nextElementSibling;
+};
+
+/** Forwards a wheel gesture the overlay intercepted to the nearest scroller under it. */
+export const scrollFrom = (element: Element | undefined, event: WheelEvent) => {
+  // Pixels per WheelEvent.deltaMode unit: pixel, line, page.
+  const scale = [1, 16, innerHeight][event.deltaMode] ?? 1;
+  const dx = event.deltaX * scale;
+  const dy = event.deltaY * scale;
+  for (let node = element ?? null; node; node = node.parentElement ?? hostOf(node)) {
+    const style = getComputedStyle(node);
+    const isDocument = node === node.ownerDocument.scrollingElement;
+    const scrollsY = node.scrollHeight > node.clientHeight && (isDocument || /auto|scroll|overlay/.test(style.overflowY));
+    const scrollsX = node.scrollWidth > node.clientWidth && (isDocument || /auto|scroll|overlay/.test(style.overflowX));
+    if ((dy && scrollsY) || (dx && scrollsX)) {
+      node.scrollBy(dx, dy);
+      return;
+    }
+  }
+  scrollBy(dx, dy);
+};
+
+/** Unique `data-ui-grab-*` probe attribute that works outside secure contexts. */
+export const probeAttribute = () => {
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `data-ui-grab-${hex}`;
+};
+
+export type SaveCallbacks = {
+  readonly onStart: () => void;
+  readonly onSaved: () => void;
+  readonly onError: (message: string) => void;
+};
+
+/** Marks the target and its hosts with a probe attribute, sends the grab, and cleans up on exit. */
+export const saveGrab = async (element: Element, note: string, callbacks: SaveCallbacks) => {
+  callbacks.onStart();
+  let attribute: string | undefined;
+  let hosts: Array<Element> = [];
+  try {
+    if (!element.isConnected) throw new Error("The element left the page. Pick it again.");
+    const located = locate(element);
+    hosts = located.hosts;
+    attribute = probeAttribute();
+    element.setAttribute(attribute, "target");
+    for (const frameOrShadowHost of hosts) frameOrShadowHost.setAttribute(attribute, "host");
+    const request: GrabRequest = {
+      note: note.trim(),
+      page: { title: document.title.slice(0, 500), url: location.href.slice(0, 4000) },
+      element: summarize(element),
+      locator: located.hops,
+      probeAttribute: attribute,
+    };
+    const response: { ok?: boolean; message?: string } | undefined = await chrome.runtime.sendMessage({
+      type: "grab",
+      request,
+    });
+    if (!response?.ok) throw new Error(response?.message ?? "The extension did not answer.");
+    callbacks.onSaved();
+  } catch (error) {
+    callbacks.onError(`Not saved: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    if (attribute) {
+      element.removeAttribute(attribute);
+      for (const frameOrShadowHost of hosts) frameOrShadowHost.removeAttribute(attribute);
+    }
+  }
+};

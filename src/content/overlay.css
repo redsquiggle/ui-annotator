@@ -1,0 +1,8 @@
+/* StyleX appends the compiled rules here; the build inlines the result into the shadow root. */
+
+/* Last resort for the tooltip and note panel: pinned to the viewport's bottom-left corner. */
+@position-try --ui-annotator-inside {
+  position-area: none;
+  inset: auto auto 8px 8px;
+  margin: 0;
+}

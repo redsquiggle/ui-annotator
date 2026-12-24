@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ${{ forgejo.ref == 'refs/heads/main' && 'ui-annotator-main' || format('ui-annotator-{0}-{1}', forgejo.event_name, forgejo.ref) }}
+  cancel-in-progress: ${{ forgejo.ref != 'refs/heads/main' }}
+
+defaults:
+  run:
+    shell: sh
+
+env:
+  CI: "true"
+
+jobs:
+  build:
+    runs-on: isolated-linux
+    timeout-minutes: 15
+    steps:
+      - name: Check out exact revision
+        run: |
+          set -eu
+          git init .
+          git remote add origin "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git"
+          git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" fetch --depth 1 origin "$FORGEJO_SHA"
+          git checkout --detach FETCH_HEAD
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun run lint
+      - run: bun run test
+      - name: Build and verify package
+        run: |
+          set -eu
+          bun run package
+          unzip -p ui-annotator.zip manifest.json | bun -e 'if (JSON.parse(await Bun.stdin.text()).manifest_version !== 3) throw new Error("Invalid extension manifest")'

@@ -1,0 +1,48 @@
+{
+  "name": "ui-annotator",
+  "version": "0.1.0",
+  "description": "Grab page elements with a note, then copy a prompt with element details and DOM locators for a coding agent.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "homepage": "https://github.com/treyhoover/ui-annotator",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/treyhoover/ui-annotator.git"
+  },
+  "scripts": {
+    "build": "bun run build:extension",
+    "build:extension": "vite build -c vite.popup.config.ts && vite build -c vite.content.config.ts",
+    "package": "bun run build && rm -f ui-annotator.zip && (cd dist && zip -qr ../ui-annotator.zip . -x icons/icon.svg)",
+    "storybook": "storybook dev -p 6007",
+    "check": "tsc",
+    "lint": "oxlint",
+    "test": "bun test src",
+    "e2e": "e2e"
+  },
+  "devDependencies": {
+    "@ai-sdk/typesafe-ai": "^3.0.30",
+    "@e2e-dev/decision": "^0.3.0",
+    "@e2e-dev/web": "^0.15.3",
+    "@storybook/react-vite": "10.6.0",
+    "@stylexjs/unplugin": "0.19.0",
+    "@types/bun": "latest",
+    "@types/chrome": "^0.3.6",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.1",
+    "ai": "^7.0.134",
+    "e2e": "^0.21.3",
+    "oxlint": "^1.90.0",
+    "storybook": "10.6.0",
+    "typescript": "^6.0.2",
+    "vite": "^8.2.1"
+  },
+  "dependencies": {
+    "@effect/atom-react": "4.0.7",
+    "@stylexjs/stylex": "0.19.0",
+    "effect": "4.0.7",
+    "react": "19.3.0",
+    "react-dom": "19.3.0"
+  }
+}
