@@ -40,11 +40,16 @@ PRIVATE & LOCAL-ONLY
 Everything stays in your browser's local storage. UI Annotator makes zero network requests, collects no analytics, and requires no account.
 ```
 
-## Graphic assets checklist
+## Graphic assets
 
-- **Store icon (128×128 PNG):** `public/icons/icon-128.png`
-- **Screenshots (at least 1 required, 1280×800 or 640×400 PNG/JPEG):** capture the element picker overlay + note popover and the Chrome side panel showing saved grabs.
-- **Small promo tile (optional, 440×280 PNG/JPEG):** recommended for better store presentation.
+All images are 24-bit RGB PNGs (no alpha channel), ready for direct upload:
+
+- **Store icon (128×128):** `public/icons/icon-128.png`
+- **Screenshots (1280×800):**
+  1. `docs/store/screenshot-1-inspect.png` — Element picker with DevTools box-model overlay
+  2. `docs/store/screenshot-2-note.png` — Note popover anchored to a selected element
+  3. `docs/store/screenshot-3-side-panel.png` — Side panel listing grabs across sites ready to copy
+- **Small promo tile (440×280):** `docs/store/promo-tile-440x280.png`
 
 ## Privacy practices
 
