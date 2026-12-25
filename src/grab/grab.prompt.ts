@@ -1,3 +1,6 @@
+import { Effect } from "effect";
+
+import { DEFAULT_SETTINGS, renderMustache, type Settings } from "../settings/settings.models.ts";
 import type { ElementSummary, Grab, LocatorHop } from "./grab.models.ts";
 
 export const describeElement = ({ tag, id, classes, role, label, text }: ElementSummary) => {
@@ -15,23 +18,31 @@ export const describeElement = ({ tag, id, classes, role, label, text }: Element
 export const describeLocator = (hops: ReadonlyArray<LocatorHop>) =>
   hops.map(({ root, xpath }) => (root === "document" ? xpath : `${root} ${xpath}`)).join(" » ");
 
+export const buildGrabView = (grab: Grab, index: number) => ({
+  ...grab.element,
+  classes: grab.element.classes.join(" "),
+  index: index + 1,
+  note: grab.note.trim(),
+  page: grab.page,
+  element: describeElement(grab.element),
+  react: grab.react.map(({ name, source }) => (source ? `${name} (${source})` : name)).join(" → "),
+  locator: describeLocator(grab.locator),
+});
+
 /** Plain-text context for a coding agent. */
-export const grabPrompt = (grabs: ReadonlyArray<Grab>) =>
-  [
-    "I selected these UI elements in Chrome.",
-    ...grabs.map((grab, index) =>
-      [
-        `## Grab ${index + 1}`,
-        `Note: ${grab.note.trim() || "(none)"}`,
-        `Page: ${grab.page.title || "(untitled)"} <${grab.page.url}>`,
-        `Element: ${describeElement(grab.element)}`,
-        grab.react.length > 0 &&
-          `React components (innermost first): ${grab.react
-            .map(({ name, source }) => (source ? `${name} (${source})` : name))
-            .join(" → ")}`,
-        `DOM locator: ${describeLocator(grab.locator)}`,
-      ]
-        .filter(Boolean)
-        .join("\n"),
-    ),
-  ].join("\n\n");
+export const grabPrompt = (grabs: ReadonlyArray<Grab>, settings: Settings = DEFAULT_SETTINGS) => {
+  const renderOrFallback = (template: string, view: object, fallback: string) =>
+    renderMustache(template, view).pipe(
+      Effect.catch(() => renderMustache(fallback, view)),
+      Effect.orDie,
+      Effect.runSync,
+    );
+  const items = grabs.map((grab, index) =>
+    renderOrFallback(settings.itemTemplate, buildGrabView(grab, index), DEFAULT_SETTINGS.itemTemplate),
+  );
+  return renderOrFallback(
+    settings.wrapperTemplate,
+    { grabs: items.join("\n\n"), count: grabs.length },
+    DEFAULT_SETTINGS.wrapperTemplate,
+  );
+};
