@@ -6,18 +6,25 @@ import { type CSSProperties, type RefObject, useEffect, useRef, useState } from 
 
 import type { Grab } from "../grab/grab.models.ts";
 import {
-  DEFAULT_ITEM_TEMPLATE,
-  DEFAULT_SETTINGS,
-  DEFAULT_WRAPPER_TEMPLATE,
   ITEM_VARIABLES,
-  type Settings,
   SHORTCUT_URL,
   type ShortcutCommand,
   validateTemplate,
   WRAPPER_VARIABLES,
 } from "../settings/settings.models.ts";
 import { openShortcutsAtom, saveSettingsAtom, settingsAtom, shortcutsAtom } from "./popup.atoms.ts";
-import { fallbackPreviewGrab, renderTemplatePreview, splitShortcut } from "./popup.settings.ts";
+import {
+  applyArchiveToggle,
+  applyTemplateEdit,
+  applyTemplateReset,
+  fallbackPreviewGrab,
+  initialSettingsSyncState,
+  reconcileLoadedSettings,
+  renderTemplatePreview,
+  type SettingsSyncState,
+  splitShortcut,
+  type TemplateDraft,
+} from "./popup.settings.ts";
 
 const accent = "#2563eb";
 const font = 'system-ui, -apple-system, "Segoe UI", sans-serif';
@@ -412,14 +419,8 @@ export const SettingsPanel = ({
   const loaded = AsyncResult.isSuccess(settingsResult) ? settingsResult.value : undefined;
   const shortcuts = AsyncResult.isSuccess(shortcutsResult) ? shortcutsResult.value : defaultShortcutRows;
 
-  const [hydrated, setHydrated] = useState(false);
-  const [dirty, setDirty] = useState(false);
-  const [lastValid, setLastValid] = useState<Settings>(DEFAULT_SETTINGS);
-  const [draft, setDraft] = useState({
-    wrapperTemplate: DEFAULT_SETTINGS.wrapperTemplate,
-    itemTemplate: DEFAULT_SETTINGS.itemTemplate,
-  });
-  const [archiveOnCopy, setArchiveOnCopy] = useState(DEFAULT_SETTINGS.archiveOnCopy);
+  const syncStateRef = useRef<SettingsSyncState>(initialSettingsSyncState);
+  const [syncState, setSyncState] = useState<SettingsSyncState>(initialSettingsSyncState);
   const [openVariables, setOpenVariables] = useState<{ wrapper: boolean; item: boolean }>({
     wrapper: false,
     item: false,
@@ -428,61 +429,37 @@ export const SettingsPanel = ({
   const wrapperRef = useRef<HTMLTextAreaElement | null>(null);
   const itemRef = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => {
-    if (!loaded || dirty) return;
-    setHydrated(true);
-    setLastValid(loaded);
-    setDraft({
-      wrapperTemplate: loaded.wrapperTemplate,
-      itemTemplate: loaded.itemTemplate,
-    });
-    setArchiveOnCopy(loaded.archiveOnCopy);
-  }, [loaded, dirty]);
+  const commitSyncState = (next: SettingsSyncState) => {
+    syncStateRef.current = next;
+    setSyncState(next);
+  };
 
+  useEffect(() => {
+    if (!loaded) return;
+    commitSyncState(reconcileLoadedSettings(syncStateRef.current, loaded));
+  }, [loaded]);
+
+  const { hydrated, draft, archiveOnCopy } = syncState;
   const wrapperError = validateTemplate(draft.wrapperTemplate);
   const itemError = validateTemplate(draft.itemTemplate);
   const hasInvalidTemplate = wrapperError !== undefined || itemError !== undefined;
 
-  const updateTemplates = (nextDraft: { wrapperTemplate: string; itemTemplate: string }) => {
-    setDirty(true);
-    setDraft(nextDraft);
-    const nextWrapperError = validateTemplate(nextDraft.wrapperTemplate);
-    const nextItemError = validateTemplate(nextDraft.itemTemplate);
-    if (nextWrapperError === undefined && nextItemError === undefined) {
-      const nextSettings: Settings = {
-        ...lastValid,
-        wrapperTemplate: nextDraft.wrapperTemplate,
-        itemTemplate: nextDraft.itemTemplate,
-      };
-      setLastValid(nextSettings);
-      saveSettings(nextSettings);
-    }
+  const updateTemplates = (nextDraft: TemplateDraft) => {
+    const next = applyTemplateEdit(syncStateRef.current, loaded, nextDraft);
+    commitSyncState(next.state);
+    if (next.save) saveSettings(next.save);
   };
 
   const resetTemplates = () => {
-    const nextTemplates = {
-      wrapperTemplate: DEFAULT_WRAPPER_TEMPLATE,
-      itemTemplate: DEFAULT_ITEM_TEMPLATE,
-    };
-    const nextSettings: Settings = {
-      ...lastValid,
-      ...nextTemplates,
-    };
-    setDirty(true);
-    setDraft(nextTemplates);
-    setLastValid(nextSettings);
-    saveSettings(nextSettings);
+    const next = applyTemplateReset(syncStateRef.current, loaded);
+    commitSyncState(next.state);
+    saveSettings(next.save);
   };
 
   const toggleArchiveOnCopy = () => {
-    const nextArchive = !archiveOnCopy;
-    const nextSettings: Settings = {
-      ...lastValid,
-      archiveOnCopy: nextArchive,
-    };
-    setArchiveOnCopy(nextArchive);
-    setLastValid(nextSettings);
-    saveSettings(nextSettings);
+    const next = applyArchiveToggle(syncStateRef.current, loaded);
+    commitSyncState(next.state);
+    saveSettings(next.save);
   };
 
   const previewGrab = grabs.find(({ archivedAt }) => archivedAt === undefined) ?? grabs[0] ?? fallbackPreviewGrab;
@@ -534,7 +511,7 @@ export const SettingsPanel = ({
             variablesOpen={openVariables.wrapper}
             textareaRef={wrapperRef}
             onToggleVariables={() => setOpenVariables((prev) => ({ ...prev, wrapper: !prev.wrapper }))}
-            onChange={(wrapperTemplate) => updateTemplates({ ...draft, wrapperTemplate })}
+            onChange={(wrapperTemplate) => updateTemplates({ ...syncStateRef.current.draft, wrapperTemplate })}
           />
 
           <TemplateField
@@ -547,7 +524,7 @@ export const SettingsPanel = ({
             variablesOpen={openVariables.item}
             textareaRef={itemRef}
             onToggleVariables={() => setOpenVariables((prev) => ({ ...prev, item: !prev.item }))}
-            onChange={(itemTemplate) => updateTemplates({ ...draft, itemTemplate })}
+            onChange={(itemTemplate) => updateTemplates({ ...syncStateRef.current.draft, itemTemplate })}
           />
 
           <div {...stylex.props(styles.field)}>

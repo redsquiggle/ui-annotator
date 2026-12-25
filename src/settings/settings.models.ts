@@ -56,8 +56,18 @@ export type ShortcutCommand = {
 const decodeSettingsOption = Schema.decodeUnknownOption(Settings);
 
 /** Decodes stored settings, falling back to {@link DEFAULT_SETTINGS} for missing or malformed values. */
-export const decodeSettings = (raw: unknown): Settings =>
-  Option.getOrElse(decodeSettingsOption(raw), () => DEFAULT_SETTINGS);
+export const decodeSettings = (raw: unknown): Settings => {
+  const decoded = decodeSettingsOption(raw);
+  if (Option.isNone(decoded)) return DEFAULT_SETTINGS;
+  const settings = decoded.value;
+  if (
+    validateTemplate(settings.wrapperTemplate) !== undefined ||
+    validateTemplate(settings.itemTemplate) !== undefined
+  ) {
+    return DEFAULT_SETTINGS;
+  }
+  return settings;
+};
 
 /** Renders a Mustache template as plain text without HTML escaping. */
 export const renderMustache = (template: string, view: object): Effect.Effect<string, string> =>

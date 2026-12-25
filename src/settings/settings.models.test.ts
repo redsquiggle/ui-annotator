@@ -9,6 +9,12 @@ test("decodeSettings falls back to defaults for missing, null, or malformed data
   expect(decodeSettings("invalid")).toEqual(DEFAULT_SETTINGS);
   expect(decodeSettings({ wrapperTemplate: 123 })).toEqual(DEFAULT_SETTINGS);
   expect(decodeSettings({ wrapperTemplate: "a", itemTemplate: "b", archiveOnCopy: "yes" })).toEqual(DEFAULT_SETTINGS);
+  expect(decodeSettings({ wrapperTemplate: "{{grabs}}", itemTemplate: "{{#note}}", archiveOnCopy: false })).toEqual(
+    DEFAULT_SETTINGS,
+  );
+  expect(decodeSettings({ wrapperTemplate: "{{#grabs}}", itemTemplate: "{{note}}", archiveOnCopy: false })).toEqual(
+    DEFAULT_SETTINGS,
+  );
 });
 
 test("decodeSettings returns valid stored settings", () => {

@@ -1,7 +1,8 @@
-import { useAtom, useAtomValue } from "@effect/atom-react";
+import { useAtom, useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import * as stylex from "@stylexjs/stylex";
 import { Option } from "effect";
 import { Atom, AsyncResult } from "effect/reactivity";
+import { useEffect, useState } from "react";
 
 import type { Grab } from "../grab/grab.models.ts";
 import { describeElement } from "../grab/grab.prompt.ts";
@@ -18,6 +19,7 @@ import {
   startAtom,
   viewAtom,
 } from "./popup.atoms.ts";
+import { formatCopyStatus } from "./popup.settings.ts";
 import { allSites, originOf, siteLabel, sites } from "./popup.sites.ts";
 import { SettingsPanel } from "./settings-panel.component.tsx";
 
@@ -227,16 +229,34 @@ const DeleteDialog = ({ count, onConfirm, onClose }: { count: number; onConfirm:
 export const Popup = () => {
   const grabsResult = useAtomValue(grabsAtom);
   const shortcutsResult = useAtomValue(shortcutsAtom);
+  const refreshShortcuts = useAtomRefresh(shortcutsAtom);
   const activeUrl = AsyncResult.getOrElse(useAtomValue(activePageUrlAtom), () => undefined);
   const [originFilter, setOriginFilter] = useAtom(originFilterAtom);
   const [view, setView] = useAtom(viewAtom);
   const [chosen, setChosen] = useAtom(selectedAtom);
   const [copyResult, copy] = useAtom(copyAtom);
+  const [copiedFromArchived, setCopiedFromArchived] = useState(false);
   const [removeResult, remove] = useAtom(removeAtom);
   const [pendingDelete, setPendingDelete] = useAtom(pendingDeleteAtom);
   const [startResult, start] = useAtom(startAtom);
   const archivedView = view === "archived";
   const settingsView = view === "settings";
+
+  useEffect(() => {
+    const refreshIfVisible = () => {
+      if (document.visibilityState === "visible") refreshShortcuts();
+    };
+    window.addEventListener("focus", refreshShortcuts);
+    document.addEventListener("visibilitychange", refreshIfVisible);
+    return () => {
+      window.removeEventListener("focus", refreshShortcuts);
+      document.removeEventListener("visibilitychange", refreshIfVisible);
+    };
+  }, [refreshShortcuts]);
+
+  useEffect(() => {
+    if (settingsView) refreshShortcuts();
+  }, [settingsView, refreshShortcuts]);
   const toggleShortcut = AsyncResult.isSuccess(shortcutsResult)
     ? shortcutsResult.value.find(({ name }) => name === "toggle-selection")?.shortcut
     : undefined;
@@ -267,10 +287,11 @@ export const Popup = () => {
     : AsyncResult.isSuccess(removeResult)
       ? `Deleted ${plural(removeResult.value, "grab")} from this device.`
       : AsyncResult.isSuccess(copyResult) && !copying
-        ? `Copied a prompt for ${plural(copyResult.value.count, "grab")} ${copyResult.value.archived ? `and archived ${copyResult.value.count === 1 ? "it" : "them"}.` : "(kept in Saved)."}`
+        ? formatCopyStatus(copyResult.value.count, copyResult.value.archived, copiedFromArchived)
         : "";
   // Only one outcome shows at a time; starting an action clears the other's.
   const copyNow = (grabs: ReadonlyArray<Grab>) => {
+    setCopiedFromArchived(archivedView || (grabs.length > 0 && grabs.every(({ archivedAt }) => archivedAt !== undefined)));
     start(Atom.Reset);
     remove(Atom.Reset);
     copy(grabs);

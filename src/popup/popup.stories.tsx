@@ -219,3 +219,18 @@ export const ResetTemplates: Story = {
     assertText(archiveSwitch.getAttribute("aria-checked") ?? "", "false", "archiveOnCopy preserved after reset");
   },
 };
+
+export const CopiedFromArchived: Story = {
+  args: {
+    settings: {
+      ...DEFAULT_SETTINGS,
+      archiveOnCopy: false,
+    },
+  },
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Archived" }));
+    await userEvent.click(await canvas.findByRole("checkbox", { name: "Select all" }));
+    await userEvent.click(canvas.getByRole("button", { name: "Copy prompt" }));
+    await canvas.findByText("Copied a prompt for 1 grab (kept in Archived).");
+  },
+};
