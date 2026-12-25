@@ -7,17 +7,19 @@ import type { Grab } from "../grab/grab.models.ts";
 import { describeElement } from "../grab/grab.prompt.ts";
 import {
   activePageUrlAtom,
-  archivedViewAtom,
   copyAtom,
   grabsAtom,
   originFilterAtom,
   pendingDeleteAtom,
+  type PopupView,
   removeAtom,
   selectedAtom,
-  shortcutAtom,
+  shortcutsAtom,
   startAtom,
+  viewAtom,
 } from "./popup.atoms.ts";
 import { allSites, originOf, siteLabel, sites } from "./popup.sites.ts";
+import { SettingsPanel } from "./settings-panel.component.tsx";
 
 const accent = "#2563eb";
 const font = 'system-ui, -apple-system, "Segoe UI", sans-serif';
@@ -35,10 +37,18 @@ const styles = stylex.create({
     color: "#111827",
     backgroundColor: "white",
   },
+  popupSettings: {
+    gridTemplateRows: "auto auto minmax(0, 1fr)",
+  },
   header: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "12px 12px 8px" },
   title: { margin: 0, font: `600 15px/20px ${font}` },
   muted: { margin: 0, color: "#4b5563", fontSize: 12 },
   filter: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8, padding: "0 12px 8px" },
+  filterSettings: {
+    borderBottomWidth: 1,
+    borderBottomStyle: "solid",
+    borderBottomColor: "#e5e7eb",
+  },
   site: { display: "flex", gap: 8, alignItems: "center", flex: "1 1 232px", minWidth: 0 },
   tabs: { display: "flex", flexGrow: 1, gap: 2, padding: 2, borderRadius: 8, backgroundColor: "#f3f4f6" },
   tab: {
@@ -216,15 +226,20 @@ const DeleteDialog = ({ count, onConfirm, onClose }: { count: number; onConfirm:
 
 export const Popup = () => {
   const grabsResult = useAtomValue(grabsAtom);
-  const shortcut = AsyncResult.getOrElse(useAtomValue(shortcutAtom), () => undefined);
+  const shortcutsResult = useAtomValue(shortcutsAtom);
   const activeUrl = AsyncResult.getOrElse(useAtomValue(activePageUrlAtom), () => undefined);
   const [originFilter, setOriginFilter] = useAtom(originFilterAtom);
-  const [archivedView, setArchivedView] = useAtom(archivedViewAtom);
+  const [view, setView] = useAtom(viewAtom);
   const [chosen, setChosen] = useAtom(selectedAtom);
   const [copyResult, copy] = useAtom(copyAtom);
   const [removeResult, remove] = useAtom(removeAtom);
   const [pendingDelete, setPendingDelete] = useAtom(pendingDeleteAtom);
   const [startResult, start] = useAtom(startAtom);
+  const archivedView = view === "archived";
+  const settingsView = view === "settings";
+  const toggleShortcut = AsyncResult.isSuccess(shortcutsResult)
+    ? shortcutsResult.value.find(({ name }) => name === "toggle-selection")?.shortcut
+    : undefined;
   // Keep the last good list on screen while the stream updates.
   const grabs = AsyncResult.getOrElse(grabsResult, () => [] as ReadonlyArray<Grab>);
   const activeOrigin = activeUrl ? originOf(activeUrl) : undefined;
@@ -252,7 +267,7 @@ export const Popup = () => {
     : AsyncResult.isSuccess(removeResult)
       ? `Deleted ${plural(removeResult.value, "grab")} from this device.`
       : AsyncResult.isSuccess(copyResult) && !copying
-        ? `Copied a prompt for ${plural(copyResult.value.count, "grab")} and archived ${copyResult.value.count === 1 ? "it" : "them"}.`
+        ? `Copied a prompt for ${plural(copyResult.value.count, "grab")} ${copyResult.value.archived ? `and archived ${copyResult.value.count === 1 ? "it" : "them"}.` : "(kept in Saved)."}`
         : "";
   // Only one outcome shows at a time; starting an action clears the other's.
   const copyNow = (grabs: ReadonlyArray<Grab>) => {
@@ -273,13 +288,25 @@ export const Popup = () => {
       return next;
     });
 
+  const selectView = (next: PopupView) => {
+    setView(next);
+    if (next !== "settings") {
+      setChosen(new Set());
+    }
+  };
+
   return (
-    <main {...stylex.props(styles.popup)} aria-busy={busy}>
+    <main {...stylex.props(styles.popup, settingsView && styles.popupSettings)} aria-busy={busy}>
       <header {...stylex.props(styles.header)}>
         <div>
           <h1 {...stylex.props(styles.title)}>UI Annotator</h1>
           <p {...stylex.props(styles.muted)}>
-            {savedCount} saved{shortcut ? ` · ${shortcut} to select` : " · set a shortcut in chrome://extensions/shortcuts"}
+            {savedCount} saved
+            {AsyncResult.isInitial(shortcutsResult)
+              ? ""
+              : toggleShortcut
+                ? ` · ${toggleShortcut} to select`
+                : " · No shortcut"}
           </p>
         </div>
         <div {...stylex.props(styles.actions)}>
@@ -298,105 +325,114 @@ export const Popup = () => {
         </div>
       </header>
 
-      <div {...stylex.props(styles.filter)}>
-        <div {...stylex.props(styles.tabs)} role="group" aria-label="List">
-          {[
-            { label: "Saved", archived: false },
-            { label: "Archived", archived: true },
-          ].map(({ label, archived }) => (
+      <div {...stylex.props(styles.filter, settingsView && styles.filterSettings)}>
+        <div {...stylex.props(styles.tabs)} role="group" aria-label="View">
+          {(
+            [
+              { label: "Saved", value: "saved" },
+              { label: "Archived", value: "archived" },
+              { label: "Settings", value: "settings" },
+            ] as const
+          ).map(({ label, value }) => (
             <button
-              key={label}
+              key={value}
               type="button"
-              aria-pressed={archivedView === archived}
-              {...stylex.props(styles.tab, archivedView === archived && styles.activeTab)}
-              onClick={() => {
-                setArchivedView(archived);
-                setChosen(new Set());
-              }}
+              aria-pressed={view === value}
+              {...stylex.props(styles.tab, view === value && styles.activeTab)}
+              onClick={() => selectView(value)}
             >
               {label}
             </button>
           ))}
         </div>
-        <label {...stylex.props(styles.site)}>
-          Site
-          <select
-            id="origin-filter"
-            {...stylex.props(styles.select)}
-            value={originFilter ?? ""}
-            onChange={(event) => setOriginFilter(event.target.value || undefined)}
-          >
-            <option value="">Follow tab{activeOrigin ? ` · ${siteLabel(activeOrigin)}` : " · All sites"} · {activeCount}</option>
-            {options.map(({ origin, count }) => (
-              <option key={origin} value={origin}>
-                {siteLabel(origin)} · {count}
-              </option>
-            ))}
-            <option value={allSites}>All sites · {inView.length}</option>
-          </select>
-        </label>
+        {!settingsView && (
+          <label {...stylex.props(styles.site)}>
+            Site
+            <select
+              id="origin-filter"
+              {...stylex.props(styles.select)}
+              value={originFilter ?? ""}
+              onChange={(event) => setOriginFilter(event.target.value || undefined)}
+            >
+              <option value="">Follow tab{activeOrigin ? ` · ${siteLabel(activeOrigin)}` : " · All sites"} · {activeCount}</option>
+              {options.map(({ origin, count }) => (
+                <option key={origin} value={origin}>
+                  {siteLabel(origin)} · {count}
+                </option>
+              ))}
+              <option value={allSites}>All sites · {inView.length}</option>
+            </select>
+          </label>
+        )}
       </div>
 
-      <div {...stylex.props(styles.toolbar)} role="toolbar" aria-label="Selected grabs">
-        <input
-          id="select-all"
-          type="checkbox"
-          {...stylex.props(styles.checkbox)}
-          checked={allSelected}
-          disabled={visible.length === 0}
-          onChange={() => setChosen(new Set(allSelected ? [] : visible.map(({ id }) => id)))}
-        />
-        <label {...stylex.props(styles.selection)} htmlFor="select-all">{selected.length > 0 ? `${selected.length} selected` : "Select all"}</label>
-        <button
-          type="button"
-          {...stylex.props(styles.button, styles.primary)}
-          disabled={selected.length === 0 || busy}
-          onClick={() => copyNow(selected)}
-        >
-          {copying ? "Copying…" : "Copy prompt"}
-        </button>
-        <button
-          type="button"
-          {...stylex.props(styles.button)}
-          disabled={selected.length === 0 || busy}
-          onClick={() => setPendingDelete(selected.map(({ id }) => id))}
-        >
-          {deleting ? "Deleting…" : "Delete"}
-        </button>
-      </div>
-
-      {visible.length === 0 ? (
-        <p {...stylex.props(styles.empty)}>
-          {AsyncResult.isInitial(grabsResult)
-            ? "Loading…"
-            : inView.length > 0
-              ? "No grabs on this site yet."
-              : archivedView
-                ? "Nothing archived yet. Grabs move here once you copy them."
-                : "No grabs to copy. Select an element on a page to save one here."}
-        </p>
-      ) : (
-        <ul {...stylex.props(styles.list)} aria-label={archivedView ? "Archived grabs" : "Saved grabs"}>
-          {visible.map((grab, index) => (
-            <GrabRow
-              key={grab.id}
-              grab={grab}
-              index={index}
-              selected={chosen.has(grab.id)}
-              deleting={busy}
-              onToggle={() => toggle(grab.id)}
-              onRemove={() => setPendingDelete([grab.id])}
+      {!settingsView && (
+        <>
+          <div {...stylex.props(styles.toolbar)} role="toolbar" aria-label="Selected grabs">
+            <input
+              id="select-all"
+              type="checkbox"
+              {...stylex.props(styles.checkbox)}
+              checked={allSelected}
+              disabled={visible.length === 0}
+              onChange={() => setChosen(new Set(allSelected ? [] : visible.map(({ id }) => id)))}
             />
-          ))}
-        </ul>
+            <label {...stylex.props(styles.selection)} htmlFor="select-all">{selected.length > 0 ? `${selected.length} selected` : "Select all"}</label>
+            <button
+              type="button"
+              {...stylex.props(styles.button, styles.primary)}
+              disabled={selected.length === 0 || busy}
+              onClick={() => copyNow(selected)}
+            >
+              {copying ? "Copying…" : "Copy prompt"}
+            </button>
+            <button
+              type="button"
+              {...stylex.props(styles.button)}
+              disabled={selected.length === 0 || busy}
+              onClick={() => setPendingDelete(selected.map(({ id }) => id))}
+            >
+              {deleting ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+
+          {visible.length === 0 ? (
+            <p {...stylex.props(styles.empty)}>
+              {AsyncResult.isInitial(grabsResult)
+                ? "Loading…"
+                : inView.length > 0
+                  ? "No grabs on this site yet."
+                  : archivedView
+                    ? "Nothing archived yet. Grabs move here once you copy them."
+                    : "No grabs to copy. Select an element on a page to save one here."}
+            </p>
+          ) : (
+            <ul {...stylex.props(styles.list)} aria-label={archivedView ? "Archived grabs" : "Saved grabs"}>
+              {visible.map((grab, index) => (
+                <GrabRow
+                  key={grab.id}
+                  grab={grab}
+                  index={index}
+                  selected={chosen.has(grab.id)}
+                  deleting={busy}
+                  onToggle={() => toggle(grab.id)}
+                  onRemove={() => setPendingDelete([grab.id])}
+                />
+              ))}
+            </ul>
+          )}
+
+          <footer {...stylex.props(styles.footer)}>
+            {error && <p role="alert" {...stylex.props(styles.error)}>{error}</p>}
+            <p role="status" {...stylex.props(styles.muted)}>
+              {status}
+            </p>
+          </footer>
+        </>
       )}
 
-      <footer {...stylex.props(styles.footer)}>
-        {error && <p role="alert" {...stylex.props(styles.error)}>{error}</p>}
-        <p role="status" {...stylex.props(styles.muted)}>
-          {status}
-        </p>
-      </footer>
+      <SettingsPanel active={settingsView} grabs={grabs} />
+
       {pendingDelete && (
         <DeleteDialog
           count={pendingDelete.length}

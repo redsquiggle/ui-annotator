@@ -2,6 +2,7 @@ import { RegistryProvider } from "@effect/atom-react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { Atom } from "effect/reactivity";
 
+import { DEFAULT_SETTINGS } from "../settings/settings.models.ts";
 import { collectionStubLayer, type CollectionStubOptions, sampleGrabs } from "./collection.stub.layer.ts";
 import { collectionRuntime } from "./popup.atoms.ts";
 import { Popup } from "./popup.component.tsx";
@@ -21,6 +22,18 @@ export default meta;
 
 type Story = StoryObj<typeof meta>;
 
+const assertText = (actual: string, expected: string, label: string) => {
+  if (actual !== expected) {
+    throw new Error(`${label}: expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}`);
+  }
+};
+
+const assertIncludes = (actual: string, expected: string, label: string) => {
+  if (!actual.includes(expected)) {
+    throw new Error(`${label}: expected ${JSON.stringify(actual)} to include ${JSON.stringify(expected)}`);
+  }
+};
+
 export const Grabs: Story = { args: {} };
 export const Empty: Story = { args: { grabs: [] } };
 /** The active tab's site has no grabs; "All sites" shows the rest. */
@@ -36,7 +49,7 @@ export const Copied: Story = {
   play: async ({ canvas, userEvent }) => {
     await userEvent.click(await canvas.findByRole("checkbox", { name: "Select all" }));
     await userEvent.click(canvas.getByRole("button", { name: "Copy prompt" }));
-    await canvas.findByText(/Copied a prompt/);
+    await canvas.findByText("Copied a prompt for 1 grab and archived it.");
   },
 };
 
@@ -69,5 +82,140 @@ export const AllSites: Story = {
   play: async ({ canvas, userEvent }) => {
     await canvas.findByRole("listitem");
     await userEvent.selectOptions(canvas.getByRole("combobox"), "all");
+  },
+};
+
+export const Settings: Story = {
+  args: {},
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await canvas.findByRole("heading", { name: "Copy template" });
+    await canvas.findByText("Plain-text Mustache · Auto-saved locally");
+    await canvas.findByText(/Make this button match the secondary style/);
+    const archiveSwitch = canvas.getByRole("switch", { name: "Archive grabs after copying" });
+    assertText(archiveSwitch.getAttribute("aria-checked") ?? "", "true", "archive switch default");
+    await canvas.findByText("Copied grabs move to Archived.");
+  },
+};
+
+export const Edited: Story = {
+  args: {
+    settings: {
+      wrapperTemplate: "Review ({{count}})\n\n{{grabs}}",
+      itemTemplate: "{{page.title}} → {{text}}\n{{note}}",
+      archiveOnCopy: false,
+    },
+  },
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await canvas.findByText(/Review \(1\)/);
+    await canvas.findByText(/Checkout · Acme → Place order/);
+    const archiveSwitch = canvas.getByRole("switch", { name: "Archive grabs after copying" });
+    assertText(archiveSwitch.getAttribute("aria-checked") ?? "", "false", "archive switch off");
+    await canvas.findByText("Copied grabs stay in Saved.");
+  },
+};
+
+export const Invalid: Story = {
+  args: {},
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    const itemField = (await canvas.findByLabelText("Item template")) as HTMLTextAreaElement;
+    await userEvent.clear(itemField);
+    await userEvent.type(itemField, "{{{{#note}}Note: {{{{note}}");
+    assertText(itemField.value, "{{#note}}Note: {{note}}", "invalid draft preserved");
+    const alert = await canvas.findByRole("alert");
+    assertIncludes(alert.textContent ?? "", "Unclosed section", "syntax alert");
+    assertText(itemField.getAttribute("aria-invalid") ?? "", "true", "aria-invalid");
+    assertText(itemField.getAttribute("aria-describedby") ?? "", alert.id, "aria-describedby");
+    await canvas.findByText("Plain-text Mustache · Auto-save paused");
+    await canvas.findByText("Fix the template to resume preview.");
+
+    // Toggling archive-on-copy still persists while template draft is invalid.
+    await userEvent.click(canvas.getByRole("switch", { name: "Archive grabs after copying" }));
+    await canvas.findByText("Copied grabs stay in Saved.");
+    await userEvent.click(canvas.getByRole("button", { name: "Saved" }));
+    await userEvent.click(await canvas.findByRole("checkbox", { name: "Select all" }));
+    await userEvent.click(canvas.getByRole("button", { name: "Copy prompt" }));
+    await canvas.findByText("Copied a prompt for 1 grab (kept in Saved).");
+
+    // Returning to Settings preserves the invalid draft.
+    await userEvent.click(canvas.getByRole("button", { name: "Settings" }));
+    await canvas.findByRole("alert");
+  },
+};
+
+export const Variables: Story = {
+  args: {},
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    const [wrapperToggle, itemToggle] = await canvas.findAllByRole("button", { name: /Variables/ });
+    await userEvent.click(wrapperToggle!);
+    await userEvent.click(itemToggle!);
+    await canvas.findByRole("button", { name: "{{count}}" });
+    await canvas.findByRole("button", { name: "{{locator}}" });
+    const wrapperField = canvas.getByLabelText("Wrapper template") as HTMLTextAreaElement;
+    wrapperField.setSelectionRange(0, 0);
+    await userEvent.click(canvas.getByRole("button", { name: "{{count}}" }));
+    assertIncludes(wrapperField.value, "{{count}}", "inserted wrapper token");
+  },
+};
+
+export const Unassigned: Story = {
+  args: {
+    shortcuts: [
+      { name: "toggle-selection", description: "Select an element to grab", shortcut: undefined },
+      { name: "copy-all", description: "Copy a prompt for this site's saved grabs", shortcut: undefined },
+    ],
+  },
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await canvas.findByText(/No shortcut/);
+    const unassigned = await canvas.findAllByText("Not assigned");
+    assertText(String(unassigned.length), "2", "unassigned shortcut count");
+  },
+};
+
+export const EmptyPrompt: Story = {
+  args: {},
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    const wrapperField = await canvas.findByLabelText("Wrapper template");
+    await userEvent.clear(wrapperField);
+    await canvas.findByText("Empty prompt");
+  },
+};
+
+export const ShortcutHelp: Story = {
+  args: {},
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await userEvent.click(await canvas.findByRole("button", { name: /Change shortcuts/ }));
+    await canvas.findByText(
+      (_, element) =>
+        element?.tagName === "P" &&
+        element.textContent === "Open chrome://extensions/shortcuts in Chrome to change bindings.",
+    );
+  },
+};
+
+export const ResetTemplates: Story = {
+  args: {
+    settings: {
+      wrapperTemplate: "Custom ({{count}})\n{{grabs}}",
+      itemTemplate: "- {{text}}",
+      archiveOnCopy: false,
+    },
+  },
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await canvas.findByText(/Custom \(1\)/);
+    await userEvent.click(canvas.getByRole("button", { name: "Reset to defaults" }));
+    const wrapperField = canvas.getByLabelText("Wrapper template") as HTMLTextAreaElement;
+    const itemField = canvas.getByLabelText("Item template") as HTMLTextAreaElement;
+    assertText(wrapperField.value, DEFAULT_SETTINGS.wrapperTemplate, "reset wrapper template");
+    assertText(itemField.value, DEFAULT_SETTINGS.itemTemplate, "reset item template");
+    const archiveSwitch = canvas.getByRole("switch", { name: "Archive grabs after copying" });
+    assertText(archiveSwitch.getAttribute("aria-checked") ?? "", "false", "archiveOnCopy preserved after reset");
   },
 };
