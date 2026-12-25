@@ -16,6 +16,11 @@ export type TemplateDraft = {
   readonly itemTemplate: string;
 };
 
+export type SettingsSaveToken = {
+  readonly templates?: number;
+  readonly archiveOnCopy?: number;
+};
+
 export type SettingsSyncState = {
   readonly hydrated: boolean;
   readonly lastValid: Settings;
@@ -23,6 +28,8 @@ export type SettingsSyncState = {
   readonly archiveOnCopy: boolean;
   readonly pendingTemplates: TemplateDraft | undefined;
   readonly pendingArchiveOnCopy: boolean | undefined;
+  readonly templateRevision: number;
+  readonly archiveRevision: number;
 };
 
 export const initialSettingsSyncState: SettingsSyncState = {
@@ -35,6 +42,8 @@ export const initialSettingsSyncState: SettingsSyncState = {
   archiveOnCopy: DEFAULT_SETTINGS.archiveOnCopy,
   pendingTemplates: undefined,
   pendingArchiveOnCopy: undefined,
+  templateRevision: 0,
+  archiveRevision: 0,
 };
 
 const sameTemplates = (a: TemplateDraft, b: TemplateDraft) =>
@@ -73,6 +82,8 @@ export const reconcileLoadedSettings = (
     },
     pendingTemplates,
     pendingArchiveOnCopy,
+    templateRevision: state.templateRevision,
+    archiveRevision: state.archiveRevision,
   };
 };
 
@@ -80,11 +91,16 @@ export const applyTemplateEdit = (
   state: SettingsSyncState,
   loaded: Settings | undefined,
   nextDraft: TemplateDraft,
-): { readonly state: SettingsSyncState; readonly save: Settings | undefined } => {
+): {
+  readonly state: SettingsSyncState;
+  readonly save: Settings | undefined;
+  readonly token: SettingsSaveToken | undefined;
+} => {
   if (hasTemplateSyntaxError(nextDraft)) {
     return {
       state: { ...state, draft: nextDraft },
       save: undefined,
+      token: undefined,
     };
   }
   const save: Settings = {
@@ -96,21 +112,28 @@ export const applyTemplateEdit = (
     !loaded || !sameTemplates(loaded, nextDraft) || state.pendingTemplates !== undefined
       ? nextDraft
       : undefined;
+  const templateRevision = state.templateRevision + 1;
+  const token: SettingsSaveToken = {
+    templates: templateRevision,
+    ...(state.pendingArchiveOnCopy !== undefined ? { archiveOnCopy: state.archiveRevision } : {}),
+  };
   return {
     state: {
       ...state,
       draft: nextDraft,
       lastValid: save,
       pendingTemplates,
+      templateRevision,
     },
     save,
+    token,
   };
 };
 
 export const applyTemplateReset = (
   state: SettingsSyncState,
   loaded: Settings | undefined,
-): { readonly state: SettingsSyncState; readonly save: Settings } => {
+): { readonly state: SettingsSyncState; readonly save: Settings; readonly token: SettingsSaveToken } => {
   const nextTemplates: TemplateDraft = {
     wrapperTemplate: DEFAULT_WRAPPER_TEMPLATE,
     itemTemplate: DEFAULT_ITEM_TEMPLATE,
@@ -123,21 +146,28 @@ export const applyTemplateReset = (
     !loaded || !sameTemplates(loaded, nextTemplates) || state.pendingTemplates !== undefined
       ? nextTemplates
       : undefined;
+  const templateRevision = state.templateRevision + 1;
+  const token: SettingsSaveToken = {
+    templates: templateRevision,
+    ...(state.pendingArchiveOnCopy !== undefined ? { archiveOnCopy: state.archiveRevision } : {}),
+  };
   return {
     state: {
       ...state,
       draft: nextTemplates,
       lastValid: save,
       pendingTemplates,
+      templateRevision,
     },
     save,
+    token,
   };
 };
 
 export const applyArchiveToggle = (
   state: SettingsSyncState,
   loaded: Settings | undefined,
-): { readonly state: SettingsSyncState; readonly save: Settings } => {
+): { readonly state: SettingsSyncState; readonly save: Settings; readonly token: SettingsSaveToken } => {
   const nextArchive = !state.archiveOnCopy;
   const save: Settings = {
     ...state.lastValid,
@@ -147,14 +177,51 @@ export const applyArchiveToggle = (
     !loaded || loaded.archiveOnCopy !== nextArchive || state.pendingArchiveOnCopy !== undefined
       ? nextArchive
       : undefined;
+  const archiveRevision = state.archiveRevision + 1;
+  const token: SettingsSaveToken = {
+    archiveOnCopy: archiveRevision,
+    ...(state.pendingTemplates !== undefined ? { templates: state.templateRevision } : {}),
+  };
   return {
     state: {
       ...state,
       archiveOnCopy: nextArchive,
       lastValid: save,
       pendingArchiveOnCopy,
+      archiveRevision,
     },
     save,
+    token,
+  };
+};
+
+export const settleSaveFailure = (
+  state: SettingsSyncState,
+  loaded: Settings | undefined,
+  token: SettingsSaveToken,
+): SettingsSyncState => {
+  const rollbackTemplates =
+    token.templates !== undefined &&
+    state.pendingTemplates !== undefined &&
+    token.templates === state.templateRevision;
+  const rollbackArchive =
+    token.archiveOnCopy !== undefined &&
+    state.pendingArchiveOnCopy !== undefined &&
+    token.archiveOnCopy === state.archiveRevision;
+
+  if (!rollbackTemplates && !rollbackArchive) return state;
+
+  const fallback = loaded ?? DEFAULT_SETTINGS;
+  return {
+    ...state,
+    archiveOnCopy: rollbackArchive ? fallback.archiveOnCopy : state.archiveOnCopy,
+    lastValid: {
+      wrapperTemplate: rollbackTemplates ? fallback.wrapperTemplate : state.lastValid.wrapperTemplate,
+      itemTemplate: rollbackTemplates ? fallback.itemTemplate : state.lastValid.itemTemplate,
+      archiveOnCopy: rollbackArchive ? fallback.archiveOnCopy : state.lastValid.archiveOnCopy,
+    },
+    pendingTemplates: rollbackTemplates ? undefined : state.pendingTemplates,
+    pendingArchiveOnCopy: rollbackArchive ? undefined : state.pendingArchiveOnCopy,
   };
 };
 

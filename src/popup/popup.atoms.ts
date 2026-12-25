@@ -4,11 +4,22 @@ import { Atom } from "effect/reactivity";
 import type { Settings } from "../settings/settings.models.ts";
 import { collectionChromeLayer } from "./collection.chrome.layer.ts";
 import { Collection, copyGrabs } from "./collection.service.ts";
+import type { SettingsSaveToken } from "./popup.settings.ts";
 
 /** Storybook swaps the layer via `Atom.initialValue(collectionRuntime.layer, stub)`. */
 export const collectionRuntime = Atom.runtime(collectionChromeLayer);
 
 export type PopupView = "saved" | "archived" | "settings";
+
+export type SettingsSaveRequest = {
+  readonly settings: Settings;
+  readonly token: SettingsSaveToken;
+};
+
+export type SettingsSaveError = {
+  readonly message: string;
+  readonly token: SettingsSaveToken;
+};
 
 export const grabsAtom = collectionRuntime.atom(Stream.unwrap(Collection.useSync(({ grabs }) => grabs)));
 
@@ -24,8 +35,12 @@ export const shortcutsAtom = collectionRuntime.atom(
   Collection.use(({ shortcuts }) => shortcuts),
 );
 
-export const saveSettingsAtom = collectionRuntime.fn((settings: Settings) =>
-  Collection.use(({ saveSettings }) => saveSettings(settings)),
+export const saveSettingsAtom = collectionRuntime.fn(({ settings, token }: SettingsSaveRequest) =>
+  Collection.use(({ saveSettings }) =>
+    saveSettings(settings).pipe(
+      Effect.mapError((error): SettingsSaveError => ({ message: error.message, token })),
+    ),
+  ),
 );
 
 export const openShortcutsAtom = collectionRuntime.fn(() =>

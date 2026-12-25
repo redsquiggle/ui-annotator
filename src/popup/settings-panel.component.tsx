@@ -21,6 +21,7 @@ import {
   initialSettingsSyncState,
   reconcileLoadedSettings,
   renderTemplatePreview,
+  settleSaveFailure,
   type SettingsSyncState,
   splitShortcut,
   type TemplateDraft,
@@ -417,6 +418,8 @@ export const SettingsPanel = ({
   const [openShortcutsResult, openShortcuts] = useAtom(openShortcutsAtom);
 
   const loaded = AsyncResult.isSuccess(settingsResult) ? settingsResult.value : undefined;
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
   const shortcuts = AsyncResult.isSuccess(shortcutsResult) ? shortcutsResult.value : defaultShortcutRows;
 
   const syncStateRef = useRef<SettingsSyncState>(initialSettingsSyncState);
@@ -439,6 +442,13 @@ export const SettingsPanel = ({
     commitSyncState(reconcileLoadedSettings(syncStateRef.current, loaded));
   }, [loaded]);
 
+  useEffect(() => {
+    if (!AsyncResult.isFailure(saveResult)) return;
+    const error = AsyncResult.error(saveResult);
+    if (Option.isNone(error)) return;
+    commitSyncState(settleSaveFailure(syncStateRef.current, loadedRef.current, error.value.token));
+  }, [saveResult]);
+
   const { hydrated, draft, archiveOnCopy } = syncState;
   const wrapperError = validateTemplate(draft.wrapperTemplate);
   const itemError = validateTemplate(draft.itemTemplate);
@@ -447,19 +457,19 @@ export const SettingsPanel = ({
   const updateTemplates = (nextDraft: TemplateDraft) => {
     const next = applyTemplateEdit(syncStateRef.current, loaded, nextDraft);
     commitSyncState(next.state);
-    if (next.save) saveSettings(next.save);
+    if (next.save && next.token) saveSettings({ settings: next.save, token: next.token });
   };
 
   const resetTemplates = () => {
     const next = applyTemplateReset(syncStateRef.current, loaded);
     commitSyncState(next.state);
-    saveSettings(next.save);
+    saveSettings({ settings: next.save, token: next.token });
   };
 
   const toggleArchiveOnCopy = () => {
     const next = applyArchiveToggle(syncStateRef.current, loaded);
     commitSyncState(next.state);
-    saveSettings(next.save);
+    saveSettings({ settings: next.save, token: next.token });
   };
 
   const previewGrab = grabs.find(({ archivedAt }) => archivedAt === undefined) ?? grabs[0] ?? fallbackPreviewGrab;
