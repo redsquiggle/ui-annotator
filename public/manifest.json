@@ -49,7 +49,7 @@
       "suggested_key": {
         "default": "Alt+Shift+A"
       },
-      "description": "Copy a prompt for this site's saved grabs and archive them"
+      "description": "Copy a prompt for this site's saved grabs"
     }
   }
 }

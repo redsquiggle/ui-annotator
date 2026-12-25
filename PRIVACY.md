@@ -14,7 +14,7 @@ When you actively use UI Annotator, the extension reads only the information nee
 
 ## Storage and Retention
 
-- All saved and archived grabs are stored solely in your browser via `chrome.storage.local`, restricted to trusted extension contexts (`TRUSTED_CONTEXTS`) so web pages cannot read them.
+- All saved and archived grabs, along with your local settings (prompt templates and copy behavior), are stored solely in your browser via `chrome.storage.local`, restricted to trusted extension contexts (`TRUSTED_CONTEXTS`) so web pages cannot read them.
 - Nothing is sent to external servers. The extension makes no network requests, runs no analytics or telemetry, and requires no account or sign-in.
 - Clipboard writes occur only when you click **Copy prompt** or press the copy keyboard shortcut.
 - You can permanently delete any grab from the side panel at any time, or uninstall the extension to remove all stored data.

@@ -3,6 +3,12 @@ import { Effect, Stream } from "effect";
 
 import type { Grab } from "../grab/grab.models.ts";
 import { grabStorageKey } from "../grab/grab.models.ts";
+import {
+  DEFAULT_SETTINGS,
+  type Settings,
+  SETTINGS_STORAGE_KEY,
+  SHORTCUT_URL,
+} from "../settings/settings.models.ts";
 import { chromeCollection, readGrabs, setWithQuotaCompaction } from "./collection.chrome.layer.ts";
 
 const QUOTA_BYTES = 10_485_760;
@@ -73,6 +79,7 @@ type ChromeStorageMock = {
   removeCalls: Array<string[]>;
   lockRequests: Array<{ name: string; mode?: string }>;
   getAllCalls: number;
+  changeListeners: Set<(changes: Record<string, unknown>, area: string) => void>;
   setError?: Error;
   onBeforeGetAll?: (data: Record<string, unknown>) => void;
   onAfterGetAll?: (snapshot: Record<string, unknown>) => Promise<void> | void;
@@ -86,7 +93,19 @@ const withChromeStorage = async (
   const setCalls: Array<Record<string, unknown>> = [];
   const removeCalls: Array<string[]> = [];
   const lockRequests: Array<{ name: string; mode?: string }> = [];
-  const state: ChromeStorageMock = { data, setCalls, removeCalls, lockRequests, getAllCalls: 0 };
+  const changeListeners = new Set<(changes: Record<string, unknown>, area: string) => void>();
+  const state: ChromeStorageMock = {
+    data,
+    setCalls,
+    removeCalls,
+    lockRequests,
+    getAllCalls: 0,
+    changeListeners,
+  };
+
+  const emitChanges = (changes: Record<string, unknown>) => {
+    for (const listener of changeListeners) listener(changes, "local");
+  };
 
   const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
   const previousLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
@@ -98,6 +117,12 @@ const withChromeStorage = async (
     configurable: true,
     value: {
       storage: {
+        onChanged: {
+          addListener: (listener: (changes: Record<string, unknown>, area: string) => void) =>
+            changeListeners.add(listener),
+          removeListener: (listener: (changes: Record<string, unknown>, area: string) => void) =>
+            changeListeners.delete(listener),
+        },
         local: {
           get: async (keys: string | string[] | null) => {
             if (keys === null) {
@@ -120,11 +145,15 @@ const withChromeStorage = async (
               throw new Error("QUOTA_BYTES quota exceeded");
             }
             Object.assign(data, structuredClone(items));
+            emitChanges(
+              Object.fromEntries(Object.entries(items).map(([key, value]) => [key, { newValue: value }])),
+            );
           },
           remove: async (keys: string | string[]) => {
             const list = Array.isArray(keys) ? keys : [keys];
             removeCalls.push(list);
             for (const key of list) delete data[key];
+            emitChanges(Object.fromEntries(list.map((key) => [key, { newValue: undefined }])));
           },
         },
       },
@@ -448,4 +477,136 @@ test("fails cleanly without looping or deleting data on non-quota and uncompacta
       expect(mock.data.other).toBe(hugeNonGrab);
     },
   );
+});
+
+test("settings emits DEFAULT_SETTINGS for absent or malformed settings:v1 without writing on read", async () => {
+  await withChromeStorage({}, async (mock) => {
+    const initial = await Effect.runPromise(Stream.runHead(chromeCollection.settings));
+    expect(initial._tag).toBe("Some");
+    if (initial._tag === "Some") expect(initial.value).toEqual(DEFAULT_SETTINGS);
+    expect(mock.setCalls).toHaveLength(0);
+    expect(mock.changeListeners.size).toBe(0);
+  });
+
+  await withChromeStorage(
+    { [SETTINGS_STORAGE_KEY]: { wrapperTemplate: 42, itemTemplate: null, archiveOnCopy: "yes" } },
+    async (mock) => {
+      const initial = await Effect.runPromise(Stream.runHead(chromeCollection.settings));
+      expect(initial._tag).toBe("Some");
+      if (initial._tag === "Some") expect(initial.value).toEqual(DEFAULT_SETTINGS);
+      expect(mock.setCalls).toHaveLength(0);
+      expect(mock.changeListeners.size).toBe(0);
+    },
+  );
+});
+
+test("saveSettings locks, persists settings:v1 with quota compaction, preserves unrelated keys, and re-emits on settings changes only", async () => {
+  const existingLegacy = makeGrab("legacy", { createdAt: 100 });
+  const updatedGrab = makeGrab("other-grab", { createdAt: 200 });
+  const nextSettings: Settings = {
+    wrapperTemplate: "Review ({{count}}):\n{{grabs}}",
+    itemTemplate: "- {{text}} ({{note}})",
+    archiveOnCopy: false,
+  };
+
+  const initialNonImageBytes = storageBytes({
+    [grabStorageKey(existingLegacy.id)]: legacyGrab(existingLegacy, 0),
+    [grabStorageKey(updatedGrab.id)]: updatedGrab,
+    settings: { theme: "dark" },
+  });
+  const imageBytes = QUOTA_BYTES - initialNonImageBytes - 10;
+
+  await withChromeStorage(
+    {
+      [grabStorageKey(existingLegacy.id)]: legacyGrab(existingLegacy, imageBytes),
+      settings: { theme: "dark" },
+    },
+    async (mock) => {
+      const seen: Array<Settings> = [];
+      const streamRun = Effect.runPromise(
+        chromeCollection.settings.pipe(
+          Stream.take(2),
+          Stream.runForEach((value) =>
+            Effect.promise(async () => {
+              seen.push(value);
+              if (seen.length === 1) {
+                await chrome.storage.local.set({ [grabStorageKey(updatedGrab.id)]: updatedGrab });
+                await flushMicrotasks();
+                await Effect.runPromise(chromeCollection.saveSettings(nextSettings));
+              }
+            }),
+          ),
+          Effect.timeout("2 seconds"),
+        ),
+      );
+
+      await streamRun;
+
+      expect(seen).toEqual([DEFAULT_SETTINGS, nextSettings]);
+      expect(mock.data[SETTINGS_STORAGE_KEY]).toEqual(nextSettings);
+      expect(mock.data[grabStorageKey(existingLegacy.id)]).toEqual(existingLegacy);
+      expect(mock.data[grabStorageKey(updatedGrab.id)]).toEqual(updatedGrab);
+      expect(mock.data.settings).toEqual({ theme: "dark" });
+      expect(mock.lockRequests).toEqual([{ name: "ui-annotator:storage.local", mode: "exclusive" }]);
+      expect(mock.changeListeners.size).toBe(0);
+    },
+  );
+});
+
+test("saveSettings fails with CollectionError on invalid Mustache syntax without overwriting stored settings", async () => {
+  const existing: Settings = {
+    wrapperTemplate: "Keep:\n{{grabs}}",
+    itemTemplate: "- {{text}}",
+    archiveOnCopy: false,
+  };
+
+  await withChromeStorage({ [SETTINGS_STORAGE_KEY]: existing }, async (mock) => {
+    const badWrapper = await Effect.runPromise(
+      chromeCollection.saveSettings({ ...existing, wrapperTemplate: "{{#grabs}}unclosed" }).pipe(Effect.flip),
+    );
+    expect(badWrapper._tag).toBe("CollectionError");
+
+    const badItem = await Effect.runPromise(
+      chromeCollection.saveSettings({ ...existing, itemTemplate: "{{#note}}unclosed" }).pipe(Effect.flip),
+    );
+    expect(badItem._tag).toBe("CollectionError");
+
+    expect(mock.setCalls).toHaveLength(0);
+    expect(mock.data[SETTINGS_STORAGE_KEY]).toEqual(existing);
+  });
+});
+
+test("shortcuts returns toggle-selection and copy-all entries and openShortcuts opens the Chrome shortcuts page", async () => {
+  const createdUrls: Array<string | undefined> = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      commands: {
+        getAll: async () => [
+          { name: "toggle-selection", description: "Pick element", shortcut: "Alt+Shift+P" },
+          { name: "copy-all", description: "", shortcut: "" },
+        ],
+      },
+      tabs: {
+        create: async ({ url }: { url?: string }) => {
+          createdUrls.push(url);
+          return {};
+        },
+      },
+    },
+  });
+  try {
+    const shortcuts = await Effect.runPromise(chromeCollection.shortcuts);
+    expect(shortcuts).toEqual([
+      { name: "toggle-selection", description: "Pick element", shortcut: "Alt+Shift+P" },
+      { name: "copy-all", description: "Copy a prompt for this site's saved grabs", shortcut: undefined },
+    ]);
+
+    await Effect.runPromise(chromeCollection.openShortcuts);
+    expect(createdUrls).toEqual([SHORTCUT_URL]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "chrome", previous);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
 });

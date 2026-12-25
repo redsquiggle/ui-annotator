@@ -1,12 +1,26 @@
 import { Effect, Layer, Option, Queue, Schema, Stream } from "effect";
 
 import { Grab, grabStorageKey } from "../grab/grab.models.ts";
-import { Collection, CollectionError } from "./collection.service.ts";
+import {
+  DEFAULT_SETTINGS,
+  decodeSettings,
+  Settings,
+  SETTINGS_STORAGE_KEY,
+  SHORTCUT_URL,
+  type ShortcutCommand,
+} from "../settings/settings.models.ts";
+import { Collection, CollectionError, validateSettingsTemplates } from "./collection.service.ts";
 
 const prefix = grabStorageKey("");
 const storageLockName = "ui-annotator:storage.local";
 const decodeGrab = Schema.decodeUnknownOption(Grab);
 const encodeGrab = Schema.encodeSync(Grab);
+const encodeSettings = Schema.encodeSync(Settings);
+const shortcutOrder: ReadonlyArray<ShortcutCommand["name"]> = ["toggle-selection", "copy-all"];
+const shortcutFallback: Record<ShortcutCommand["name"], string> = {
+  "toggle-selection": "Select an element to grab",
+  "copy-all": "Copy a prompt for this site's saved grabs",
+};
 
 const withStorageLock = async <A>(run: () => Promise<A>): Promise<A> =>
   navigator.locks.request(storageLockName, { mode: "exclusive" }, run);
@@ -85,12 +99,19 @@ export const readGrabs = async () => {
     .sort((a, b) => b.createdAt - a.createdAt);
 };
 
-const storageChanges = Stream.callback<void>(
+const readSettings = async (): Promise<Settings> => {
+  const items: Record<string, unknown> = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
+  return decodeSettings(items[SETTINGS_STORAGE_KEY]);
+};
+
+/** Emits once now, then after every change to local storage. */
+const storageReads = Stream.callback<void>(
   (queue) =>
     Effect.acquireRelease(
       Effect.sync(() => {
         const listener = (_: unknown, area: string) => area === "local" && Queue.offerUnsafe(queue, undefined);
         chrome.storage.onChanged.addListener(listener);
+        Queue.offerUnsafe(queue, undefined);
         return listener;
       }),
       (listener) => Effect.sync(() => chrome.storage.onChanged.removeListener(listener)),
@@ -118,9 +139,6 @@ const tabChanges = Stream.callback<void>(
   ),
   { bufferSize: 1, strategy: "sliding" },
 );
-
-/** Emits once now, then after every change to local storage. */
-const storageReads = Stream.concat(Stream.succeed(undefined), storageChanges);
 
 /** The Chrome implementation as a plain object, so the service worker can swap the clipboard. */
 export const chromeCollection: Collection["Service"] = {
@@ -162,6 +180,42 @@ export const chromeCollection: Collection["Service"] = {
       Effect.orElseSucceed(() => undefined),
     )),
   ),
+  settings: storageReads.pipe(
+    Stream.mapEffect(() => attempt(readSettings).pipe(Effect.orElseSucceed(() => DEFAULT_SETTINGS))),
+    Stream.changes,
+  ),
+  saveSettings: (settings) =>
+    validateSettingsTemplates(settings).pipe(
+      Effect.andThen(() =>
+        attempt(
+          () => setWithQuotaCompaction({ [SETTINGS_STORAGE_KEY]: encodeSettings(settings) }),
+          "Couldn't save settings",
+        ),
+      ),
+    ),
+  shortcuts: attempt(() => chrome.commands.getAll()).pipe(
+    Effect.map((commands): ReadonlyArray<ShortcutCommand> =>
+      shortcutOrder.map((name) => {
+        const match = commands.find((command) => command.name === name);
+        return {
+          name,
+          description: match?.description || shortcutFallback[name],
+          shortcut: match?.shortcut || undefined,
+        };
+      }),
+    ),
+    Effect.orElseSucceed((): ReadonlyArray<ShortcutCommand> =>
+      shortcutOrder.map((name) => ({
+        name,
+        description: shortcutFallback[name],
+        shortcut: undefined,
+      })),
+    ),
+  ),
+  openShortcuts: attempt(
+    () => chrome.tabs.create({ url: SHORTCUT_URL }),
+    "Open chrome://extensions/shortcuts in Chrome to change bindings",
+  ).pipe(Effect.asVoid),
 };
 
 /** @see {@link Collection} */

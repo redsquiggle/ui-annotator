@@ -1,7 +1,8 @@
 import { Effect, Layer, Ref, Stream, SubscriptionRef } from "effect";
 
 import type { Grab } from "../grab/grab.models.ts";
-import { Collection, CollectionError } from "./collection.service.ts";
+import { DEFAULT_SETTINGS, type Settings, type ShortcutCommand } from "../settings/settings.models.ts";
+import { Collection, CollectionError, validateSettingsTemplates } from "./collection.service.ts";
 
 export const sampleGrabs: ReadonlyArray<Grab> = [
   {
@@ -41,12 +42,27 @@ export const sampleGrabs: ReadonlyArray<Grab> = [
   },
 ];
 
+const defaultStubShortcuts: ReadonlyArray<ShortcutCommand> = [
+  {
+    name: "toggle-selection",
+    description: "Select an element to grab",
+    shortcut: "Alt+Shift+C",
+  },
+  {
+    name: "copy-all",
+    description: "Copy a prompt for this site's saved grabs",
+    shortcut: "Alt+Shift+A",
+  },
+];
+
 export type CollectionStubOptions = {
   readonly grabs?: ReadonlyArray<Grab>;
   readonly failCopy?: boolean;
   readonly failRemove?: boolean;
   readonly failStart?: boolean;
   readonly activePageUrl?: string;
+  readonly settings?: Settings;
+  readonly shortcuts?: ReadonlyArray<ShortcutCommand>;
 };
 
 /** In-memory Collection for Storybook. @see {@link Collection} */
@@ -56,10 +72,13 @@ export const collectionStubLayer = ({
   failRemove = false,
   failStart = false,
   activePageUrl = "http://localhost:5173/cart",
+  settings = DEFAULT_SETTINGS,
+  shortcuts = defaultStubShortcuts,
 }: CollectionStubOptions = {}) =>
   Layer.effect(Collection)(
     Effect.gen(function* () {
       const store = yield* SubscriptionRef.make(grabs);
+      const settingsStore = yield* SubscriptionRef.make(settings);
       const removeFailure = yield* Ref.make(failRemove);
       const dropEntries = (ids: ReadonlyArray<string>) =>
         SubscriptionRef.update(store, (all) => all.filter(({ id }) => !ids.includes(id)));
@@ -89,6 +108,15 @@ export const collectionStubLayer = ({
           : Effect.void,
         shortcut: Effect.succeed("⌥⇧C"),
         activePageUrl: Stream.succeed(activePageUrl),
+        settings: SubscriptionRef.changes(settingsStore),
+        saveSettings: (next) =>
+          validateSettingsTemplates(next).pipe(
+            Effect.andThen(() => SubscriptionRef.set(settingsStore, next)),
+          ),
+        shortcuts: Effect.succeed(shortcuts),
+        openShortcuts: Effect.fail(
+          new CollectionError({ message: "Open chrome://extensions/shortcuts in Chrome to change bindings." }),
+        ),
       });
     }),
   );
