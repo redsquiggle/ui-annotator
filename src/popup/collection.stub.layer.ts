@@ -63,6 +63,7 @@ export type CollectionStubOptions = {
   readonly activePageUrl?: string;
   readonly settings?: Settings;
   readonly shortcuts?: ReadonlyArray<ShortcutCommand>;
+  readonly readShortcuts?: () => ReadonlyArray<ShortcutCommand>;
 };
 
 /** In-memory Collection for Storybook. @see {@link Collection} */
@@ -74,6 +75,7 @@ export const collectionStubLayer = ({
   activePageUrl = "http://localhost:5173/cart",
   settings = DEFAULT_SETTINGS,
   shortcuts = defaultStubShortcuts,
+  readShortcuts,
 }: CollectionStubOptions = {}) =>
   Layer.effect(Collection)(
     Effect.gen(function* () {
@@ -113,7 +115,12 @@ export const collectionStubLayer = ({
           validateSettingsTemplates(next).pipe(
             Effect.andThen(() => SubscriptionRef.set(settingsStore, next)),
           ),
-        shortcuts: Effect.succeed(shortcuts),
+        shortcuts: Effect.sync(() =>
+          (readShortcuts ? readShortcuts() : shortcuts).map((command) => ({
+            ...command,
+            shortcut: command.shortcut || undefined,
+          })),
+        ),
         openShortcuts: Effect.fail(
           new CollectionError({ message: "Open chrome://extensions/shortcuts in Chrome to change bindings." }),
         ),

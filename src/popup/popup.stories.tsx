@@ -1,8 +1,9 @@
 import { RegistryProvider } from "@effect/atom-react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { Atom } from "effect/reactivity";
+import { useState } from "react";
 
-import { DEFAULT_SETTINGS } from "../settings/settings.models.ts";
+import { DEFAULT_SETTINGS, type ShortcutCommand } from "../settings/settings.models.ts";
 import { collectionStubLayer, type CollectionStubOptions, sampleGrabs } from "./collection.stub.layer.ts";
 import { collectionRuntime } from "./popup.atoms.ts";
 import { Popup } from "./popup.component.tsx";
@@ -232,5 +233,107 @@ export const CopiedFromArchived: Story = {
     await userEvent.click(await canvas.findByRole("checkbox", { name: "Select all" }));
     await userEvent.click(canvas.getByRole("button", { name: "Copy prompt" }));
     await canvas.findByText("Copied a prompt for 1 grab (kept in Archived).");
+  },
+};
+
+const initialRefreshShortcuts = (): ReadonlyArray<ShortcutCommand> => [
+  { name: "toggle-selection", description: "Select an element to grab", shortcut: "Alt+Shift+P" },
+  { name: "copy-all", description: "Copy a prompt for this site's saved grabs", shortcut: "Alt+Shift+A" },
+];
+
+const focusRefreshSource: { commands: ReadonlyArray<ShortcutCommand> } = {
+  commands: initialRefreshShortcuts(),
+};
+
+const settingsEntryRefreshSource: { commands: ReadonlyArray<ShortcutCommand> } = {
+  commands: initialRefreshShortcuts(),
+};
+
+const findShortcutRowValue = (
+  canvas: { getByRole: (role: string, options: { name: string }) => HTMLElement },
+  label: string,
+) => {
+  const section = canvas.getByRole("heading", { name: "Keyboard shortcuts" }).closest("section");
+  const row = Array.from(section?.querySelectorAll("li") ?? []).find((item) =>
+    item.textContent?.startsWith(label),
+  );
+  if (!row) throw new Error(`Missing shortcut row for ${label}`);
+  return row.textContent ?? "";
+};
+
+const waitForCondition = async (check: () => boolean, label: string) => {
+  for (let i = 0; i < 60; i += 1) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+};
+
+const renderWithMutableShortcuts = (source: { commands: ReadonlyArray<ShortcutCommand> }) => () => {
+  const [layer] = useState(() => {
+    source.commands = initialRefreshShortcuts();
+    return collectionStubLayer({
+      readShortcuts: () => source.commands,
+    });
+  });
+  return (
+    <RegistryProvider initialValues={[Atom.initialValue(collectionRuntime.layer, layer)]}>
+      <Popup />
+    </RegistryProvider>
+  );
+};
+
+export const ShortcutsRefreshOnFocus: Story = {
+  render: renderWithMutableShortcuts(focusRefreshSource),
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await canvas.findByText("2 saved · Alt+Shift+P to select");
+    assertIncludes(findShortcutRowValue(canvas, "Select element"), "AltShiftP", "initial toggle keycap");
+    assertIncludes(findShortcutRowValue(canvas, "Copy all"), "AltShiftA", "initial copy-all keycap");
+
+    focusRefreshSource.commands = [
+      { name: "toggle-selection", description: "Select an element to grab", shortcut: "Ctrl+Shift+Y" },
+      { name: "copy-all", description: "Copy a prompt for this site's saved grabs", shortcut: "" },
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await canvas.findByText("2 saved · Alt+Shift+P to select");
+    assertIncludes(findShortcutRowValue(canvas, "Select element"), "AltShiftP", "stale toggle keycap before focus");
+    assertIncludes(findShortcutRowValue(canvas, "Copy all"), "AltShiftA", "stale copy-all keycap before focus");
+
+    window.dispatchEvent(new Event("focus"));
+    await waitForCondition(
+      () =>
+        findShortcutRowValue(canvas, "Select element").includes("CtrlShiftY") &&
+        findShortcutRowValue(canvas, "Copy all").includes("Not assigned") &&
+        canvas.queryByText("2 saved · Ctrl+Shift+Y to select") !== null,
+      "focus shortcut refresh",
+    );
+  },
+};
+
+export const ShortcutsRefreshOnSettingsEntry: Story = {
+  render: renderWithMutableShortcuts(settingsEntryRefreshSource),
+  play: async ({ canvas, userEvent }) => {
+    await userEvent.click(await canvas.findByRole("button", { name: "Settings" }));
+    await canvas.findByText("2 saved · Alt+Shift+P to select");
+    assertIncludes(findShortcutRowValue(canvas, "Select element"), "AltShiftP", "initial toggle keycap");
+    assertIncludes(findShortcutRowValue(canvas, "Copy all"), "AltShiftA", "initial copy-all keycap");
+
+    await userEvent.click(canvas.getByRole("button", { name: "Saved" }));
+    settingsEntryRefreshSource.commands = [
+      { name: "toggle-selection", description: "Select an element to grab", shortcut: "Alt+Shift+K" },
+      { name: "copy-all", description: "Copy a prompt for this site's saved grabs", shortcut: undefined },
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await canvas.findByText("2 saved · Alt+Shift+P to select");
+
+    await userEvent.click(canvas.getByRole("button", { name: "Settings" }));
+    await waitForCondition(
+      () =>
+        findShortcutRowValue(canvas, "Select element").includes("AltShiftK") &&
+        findShortcutRowValue(canvas, "Copy all").includes("Not assigned") &&
+        canvas.queryByText("2 saved · Alt+Shift+K to select") !== null,
+      "Settings-entry shortcut refresh",
+    );
   },
 };

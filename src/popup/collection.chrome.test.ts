@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { Effect, Layer, Stream } from "effect";
-import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
+import { Effect, Stream } from "effect";
 
 import type { Grab } from "../grab/grab.models.ts";
 import { grabStorageKey } from "../grab/grab.models.ts";
@@ -11,8 +10,6 @@ import {
   SHORTCUT_URL,
 } from "../settings/settings.models.ts";
 import { chromeCollection, readGrabs, setWithQuotaCompaction } from "./collection.chrome.layer.ts";
-import { Collection } from "./collection.service.ts";
-import { collectionRuntime, shortcutsAtom } from "./popup.atoms.ts";
 
 const QUOTA_BYTES = 10_485_760;
 const utf8 = new TextEncoder();
@@ -620,71 +617,6 @@ test("shortcuts returns toggle-selection and copy-all entries and openShortcuts 
     await Effect.runPromise(chromeCollection.openShortcuts);
     expect(createdUrls).toEqual([SHORTCUT_URL]);
   } finally {
-    if (previous) Object.defineProperty(globalThis, "chrome", previous);
-    else Reflect.deleteProperty(globalThis, "chrome");
-  }
-});
-
-test("shortcutsAtom retains initial bindings until refreshed and reflects updated and cleared chrome.commands", async () => {
-  let commands = [
-    { name: "toggle-selection", description: "Pick element", shortcut: "Alt+Shift+P" },
-    { name: "copy-all", description: "Copy all", shortcut: "Alt+Shift+A" },
-  ];
-  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
-  Object.defineProperty(globalThis, "chrome", {
-    configurable: true,
-    value: {
-      commands: {
-        getAll: async () => commands,
-      },
-    },
-  });
-
-  const registry = AtomRegistry.make({
-    initialValues: [Atom.initialValue(collectionRuntime.layer, Layer.succeed(Collection)(chromeCollection))],
-  });
-  const unmount = registry.mount(shortcutsAtom);
-
-  const waitForResult = async (predicate: (shortcuts: ReadonlyArray<{ name: string; shortcut: string | undefined }>) => boolean) => {
-    for (let i = 0; i < 50; i += 1) {
-      const current = registry.get(shortcutsAtom);
-      if (AsyncResult.isSuccess(current) && predicate(current.value)) return current.value;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    throw new Error(`Timed out waiting for shortcutsAtom; last=${JSON.stringify(registry.get(shortcutsAtom))}`);
-  };
-
-  try {
-    const initial = await waitForResult((items) => items.length === 2);
-    expect(initial.map(({ name, shortcut }) => [name, shortcut])).toEqual([
-      ["toggle-selection", "Alt+Shift+P"],
-      ["copy-all", "Alt+Shift+A"],
-    ]);
-
-    commands = [
-      { name: "toggle-selection", description: "Pick element", shortcut: "Ctrl+Shift+Y" },
-      { name: "copy-all", description: "Copy all", shortcut: "" },
-    ];
-    await flushMicrotasks();
-    const stillInitial = registry.get(shortcutsAtom);
-    expect(AsyncResult.isSuccess(stillInitial)).toBe(true);
-    if (AsyncResult.isSuccess(stillInitial)) {
-      expect(stillInitial.value.map(({ name, shortcut }) => [name, shortcut])).toEqual([
-        ["toggle-selection", "Alt+Shift+P"],
-        ["copy-all", "Alt+Shift+A"],
-      ]);
-    }
-
-    registry.refresh(shortcutsAtom);
-    const updated = await waitForResult(
-      (items) => items.find(({ name }) => name === "toggle-selection")?.shortcut === "Ctrl+Shift+Y",
-    );
-    expect(updated.map(({ name, shortcut }) => [name, shortcut])).toEqual([
-      ["toggle-selection", "Ctrl+Shift+Y"],
-      ["copy-all", undefined],
-    ]);
-  } finally {
-    unmount();
     if (previous) Object.defineProperty(globalThis, "chrome", previous);
     else Reflect.deleteProperty(globalThis, "chrome");
   }
