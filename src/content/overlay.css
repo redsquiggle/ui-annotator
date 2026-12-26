@@ -1,5 +1,9 @@
 /* StyleX appends the compiled rules here; the build inlines the result into the shadow root. */
 
+dialog::backdrop {
+  display: none;
+}
+
 /* Last resort for the tooltip and note panel: pinned to the viewport's bottom-left corner. */
 @position-try --ui-annotator-inside {
   position-area: none;

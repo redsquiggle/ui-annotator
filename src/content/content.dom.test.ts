@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Schema } from "effect";
 
 import { GrabRequest } from "../grab/grab.models.ts";
-import { probeAttribute, saveGrab } from "./content.dom.ts";
+import { findOpenAutoPopover, findOpenModalDialog, probeAttribute, saveGrab } from "./content.dom.ts";
 
 const withGlobals = async (overrides: Record<string, unknown>, run: () => Promise<void>) => {
   const previous = Object.entries(overrides).map(([key]) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
@@ -150,4 +150,163 @@ test("catches save-path failures before attribute assignment and resets saving",
   expect(state.saving).toBe(false);
   expect(state.error).toBe("Not saved: Entropy unavailable");
   expect(removed).toEqual([]);
+});
+
+type FakeNode = {
+  localName: string;
+  namespaceURI: string;
+  nodeType: number;
+  popover?: string | null;
+  parentElement: FakeNode | null;
+  ownerDocument: FakeDoc | null;
+  matchesSet: Set<string>;
+  shadow?: FakeShadow;
+  matches: (selector: string) => boolean;
+  getRootNode: () => FakeDoc | FakeShadow;
+};
+
+type FakeShadow = {
+  nodeType: number;
+  host: FakeNode;
+  ownerDocument: FakeDoc;
+  nodes: Array<FakeNode>;
+  querySelector: (selector: string) => FakeNode | null;
+  querySelectorAll: (selector: string) => Array<FakeNode>;
+};
+
+type FakeDoc = {
+  nodeType: number;
+  ownerDocument: null;
+  nodes: Array<FakeNode>;
+  querySelector: (selector: string) => FakeNode | null;
+  querySelectorAll: (selector: string) => Array<FakeNode>;
+  createTreeWalker: (root: FakeDoc | FakeShadow) => { nextNode: () => FakeNode | null };
+};
+
+const makeFakeDoc = () => {
+  const doc: FakeDoc = {
+    nodeType: 9,
+    ownerDocument: null,
+    nodes: [],
+    querySelector: (selector) => doc.nodes.find((node) => node.matches(selector)) ?? null,
+    querySelectorAll: (selector) => doc.nodes.filter((node) => node.matches(selector)),
+    createTreeWalker: (root) => {
+      let index = 0;
+      return { nextNode: () => root.nodes[index++] ?? null };
+    },
+  };
+  return doc;
+};
+
+const makeFakeElement = (
+  doc: FakeDoc,
+  localName: string,
+  options: {
+    parent?: FakeNode;
+    shadowRoot?: FakeShadow;
+    popover?: string | null;
+    matches?: Array<string>;
+  } = {},
+): FakeNode => {
+  const matchesSet = new Set(options.matches ?? []);
+  const node: FakeNode = {
+    localName,
+    namespaceURI: "http://www.w3.org/1999/xhtml",
+    nodeType: 1,
+    popover: options.popover ?? null,
+    parentElement: options.parent ?? null,
+    ownerDocument: doc,
+    matchesSet,
+    matches: (selector) => matchesSet.has(selector),
+    getRootNode: () => options.shadowRoot ?? doc,
+  };
+  if (options.shadowRoot) options.shadowRoot.nodes.push(node);
+  else doc.nodes.push(node);
+  return node;
+};
+
+const attachFakeShadow = (doc: FakeDoc, host: FakeNode): FakeShadow => {
+  const shadow: FakeShadow = {
+    nodeType: 11,
+    host,
+    ownerDocument: doc,
+    nodes: [],
+    querySelector: (selector) => shadow.nodes.find((node) => node.matches(selector)) ?? null,
+    querySelectorAll: (selector) => shadow.nodes.filter((node) => node.matches(selector)),
+  };
+  host.shadow = shadow;
+  return shadow;
+};
+
+test("findOpenModalDialog locates top-document and shadow modal dialogs while skipping host and iframes", async () => {
+  const topDoc = makeFakeDoc();
+  const skip = makeFakeElement(topDoc, "ui-annotator");
+  const skipShadow = attachFakeShadow(topDoc, skip);
+  makeFakeElement(topDoc, "dialog", { shadowRoot: skipShadow, matches: ["dialog:modal", ":modal"] });
+
+  const iframeDoc = makeFakeDoc();
+  const iframeDialog = makeFakeElement(iframeDoc, "dialog", { matches: ["dialog:modal", ":modal"] });
+  const iframeButton = makeFakeElement(iframeDoc, "button", { parent: iframeDialog });
+
+  const shadowHost = makeFakeElement(topDoc, "my-modal");
+  const closedShadow = attachFakeShadow(topDoc, shadowHost);
+  const shadowDialog = makeFakeElement(topDoc, "dialog", { shadowRoot: closedShadow, matches: ["dialog:modal", ":modal"] });
+  const shadowButton = makeFakeElement(topDoc, "button", { parent: shadowDialog, shadowRoot: closedShadow });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: FakeNode) => element.shadow ?? null,
+        },
+      },
+    },
+    async () => {
+      expect(findOpenModalDialog(skip as unknown as Element, iframeButton as unknown as Element)).toBe(
+        shadowDialog as unknown as Element,
+      );
+      expect(findOpenModalDialog(skip as unknown as Element, shadowButton as unknown as Element)).toBe(
+        shadowDialog as unknown as Element,
+      );
+      const lightDialog = makeFakeElement(topDoc, "dialog", { matches: ["dialog:modal", ":modal"] });
+      expect(findOpenModalDialog(skip as unknown as Element)).toBe(lightDialog as unknown as Element);
+    },
+  );
+});
+
+test("findOpenAutoPopover prefers the innermost open popover=auto ancestor and ignores manual popovers and skip", async () => {
+  const topDoc = makeFakeDoc();
+  const skip = makeFakeElement(topDoc, "ui-annotator", { popover: "auto", matches: [":popover-open"] });
+  const outer = makeFakeElement(topDoc, "div", { popover: "auto", matches: [":popover-open"] });
+  const inner = makeFakeElement(topDoc, "div", { parent: outer, popover: "auto", matches: [":popover-open"] });
+  const innerButton = makeFakeElement(topDoc, "button", { parent: inner });
+  const manual = makeFakeElement(topDoc, "div", { parent: inner, popover: "manual", matches: [":popover-open"] });
+  const manualButton = makeFakeElement(topDoc, "button", { parent: manual });
+
+  const shadowHost = makeFakeElement(topDoc, "my-menu");
+  const shadow = attachFakeShadow(topDoc, shadowHost);
+  const shadowPop = makeFakeElement(topDoc, "div", { shadowRoot: shadow, popover: "auto", matches: [":popover-open"] });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: FakeNode) => element.shadow ?? null,
+        },
+      },
+    },
+    async () => {
+      expect(findOpenAutoPopover(skip as unknown as Element, innerButton as unknown as Element)).toBe(
+        inner as unknown as HTMLElement,
+      );
+      expect(findOpenAutoPopover(skip as unknown as Element, manualButton as unknown as Element)).toBe(
+        inner as unknown as HTMLElement,
+      );
+      expect(findOpenAutoPopover(skip as unknown as Element)).toBe(shadowPop as unknown as HTMLElement);
+    },
+  );
 });

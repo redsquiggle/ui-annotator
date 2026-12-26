@@ -57,6 +57,71 @@ export const deepestAt = (x: number, y: number) => {
   return found;
 };
 
+const isOpenModalDialog = (element: Element, skip: Element) =>
+  element !== skip && element.localName === "dialog" && element.matches(":modal");
+
+const isOpenAutoPopover = (element: Element, skip: Element): element is HTMLElement =>
+  element !== skip &&
+  element.namespaceURI === XHTML &&
+  (element as HTMLElement).popover === "auto" &&
+  element.matches(":popover-open");
+
+const lastMatchInTree = <T extends Element>(
+  root: Document | ShadowRoot,
+  selector: string,
+  match: (element: Element) => element is T,
+  skip: Element,
+): T | null => {
+  let found: T | null = null;
+  for (const element of root.querySelectorAll(selector)) {
+    if (match(element) && element !== skip) found = element;
+  }
+  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+  if (!doc?.createTreeWalker) return found;
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node as Element;
+    if (element === skip) continue;
+    const shadow = shadowOf(element);
+    if (!shadow) continue;
+    const nested = lastMatchInTree(shadow, selector, match, skip);
+    if (nested) found = nested;
+  }
+  return found;
+};
+
+const topDocumentAncestor = <T extends Element>(
+  preferred: Element | undefined,
+  predicate: (element: Element) => element is T,
+): T | null => {
+  if (!preferred || preferred.ownerDocument !== document) return null;
+  for (let node: Element | null = preferred; node; ) {
+    if (predicate(node)) return node;
+    if (node.parentElement) node = node.parentElement;
+    else {
+      const root = node.getRootNode();
+      node = isShadowRoot(root) ? root.host : null;
+    }
+  }
+  return null;
+};
+
+/** Open native modal `<dialog>` in the top document (or its shadow roots), skipping `skip`. */
+export const findOpenModalDialog = (skip: Element, preferred?: Element): Element | null => {
+  const ancestor = topDocumentAncestor(preferred, (el): el is Element => isOpenModalDialog(el, skip));
+  if (ancestor) return ancestor;
+  const direct = document.querySelector("dialog:modal");
+  if (direct && direct !== skip) return direct;
+  return lastMatchInTree(document, "dialog:modal", (el): el is Element => isOpenModalDialog(el, skip), skip);
+};
+
+/** Topmost open native `popover="auto"` in the top document (or its shadow roots), skipping `skip`. */
+export const findOpenAutoPopover = (skip: Element, preferred?: Element): HTMLElement | null => {
+  const ancestor = topDocumentAncestor(preferred, (el): el is HTMLElement => isOpenAutoPopover(el, skip));
+  if (ancestor) return ancestor;
+  return lastMatchInTree(document, ":popover-open", (el): el is HTMLElement => isOpenAutoPopover(el, skip), skip);
+};
+
 const intersect = (a: Rect, b: Rect): Rect => {
   const x = Math.max(a.x, b.x);
   const y = Math.max(a.y, b.y);

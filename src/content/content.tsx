@@ -1,11 +1,20 @@
 import * as stylex from "@stylexjs/stylex";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import type { KeyboardEvent, MouseEvent, PointerEvent, WheelEvent } from "react";
 import { createRoot } from "react-dom/client";
 
 import type { Rect } from "../grab/grab.models.ts";
-import { type BoxModel, boxModel, deepestAt, geometry, saveGrab, scrollFrom, step } from "./content.dom.ts";
+import {
+  type BoxModel,
+  boxModel,
+  deepestAt,
+  findOpenAutoPopover,
+  findOpenModalDialog,
+  geometry,
+  saveGrab,
+  scrollFrom,
+  step,
+} from "./content.dom.ts";
 import { Inspect, NotePanel, overlayStyles, PickerHint, Selection, Toast } from "./overlay.component.tsx";
 
 /*
@@ -27,6 +36,7 @@ type Picker = {
   readonly selected?: Target | undefined;
   readonly saving: boolean;
   readonly error?: string | undefined;
+  readonly useModalDialog: boolean;
 };
 
 declare global {
@@ -37,23 +47,142 @@ declare global {
 // Replaced with the compiled StyleX CSS at build time (vite.content.config.ts).
 const css = "__UI_ANNOTATOR_CSS__";
 
-const off: Picker = { active: false, saving: false };
+const CAPTURE_EVENTS = [
+  "pointermove",
+  "pointerdown",
+  "pointerup",
+  "mousedown",
+  "mouseup",
+  "click",
+  "contextmenu",
+  "wheel",
+  "keydown",
+  "keyup",
+  "keypress",
+  "focusin",
+  "focusout",
+  "blur",
+  "input",
+] as const;
+
+const supportsPopoverSource = typeof ToggleEvent !== "undefined" && "source" in ToggleEvent.prototype;
+const activationAnnouncement = "Element picker active. Click an element, or use arrow keys and Enter. Esc exits.";
+
+const off: Picker = { active: false, saving: false, useModalDialog: false };
 // Kept alive: the controller writes them before React mounts and subscribes.
 const pickerAtom = Atom.make<Picker>(off).pipe(Atom.keepAlive);
 const toastAtom = Atom.make<string | undefined>(undefined).pipe(Atom.keepAlive);
 const registry = AtomRegistry.make();
 
 const host = document.createElement("ui-annotator");
-host.style.cssText = "all: initial; position: fixed; inset: 0 auto auto 0; z-index: 2147483647;";
+host.popover = "manual";
+host.style.cssText =
+  "all: initial; position: fixed; inset: 0 auto auto 0; margin: 0; border: 0; padding: 0; width: 0; height: 0; background: transparent; overflow: visible; pointer-events: none; display: none;";
 const shadow = host.attachShadow({ mode: "closed" });
-// Keep the page's bubbling listeners (shortcuts, click-outside handlers) from reacting to the overlay.
-for (const type of ["keydown", "keyup", "keypress", "click", "pointerdown", "pointerup", "mousedown", "mouseup", "wheel", "input"])
-  host.addEventListener(type, (event) => event.stopPropagation());
 
 let pointer: { x: number; y: number } | undefined;
 let returnFocus: Element | null = null;
+let activeAutoPopover: HTMLElement | null = null;
+let modalDialogEl: HTMLDialogElement | null = null;
+let listenersAttached = false;
+let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
+let savedCursor: { value: string; priority: string } | undefined;
 
 const set = (patch: Partial<Picker>) => registry.set(pickerAtom, { ...registry.get(pickerAtom), ...patch });
+
+const stopEvent = (event: Event, preventDefault = true) => {
+  if (preventDefault) event.preventDefault();
+  event.stopImmediatePropagation();
+};
+
+const promoteHost = (autoPopover?: HTMLElement | null) => {
+  if (autoPopover && !supportsPopoverSource) {
+    if (host.matches(":popover-open")) host.hidePopover();
+    if (host.parentElement !== autoPopover) autoPopover.append(host);
+    host.popover = "manual";
+    host.style.display = "block";
+    host.showPopover();
+    return;
+  }
+  if (host.parentElement !== document.documentElement) {
+    if (host.matches(":popover-open")) host.hidePopover();
+    document.documentElement.append(host);
+  }
+  host.style.display = "block";
+  if (host.matches(":popover-open")) host.hidePopover();
+  if (autoPopover && supportsPopoverSource) {
+    host.popover = "auto";
+    (host.showPopover as (options?: { source?: HTMLElement }) => void)({ source: autoPopover });
+    return;
+  }
+  host.popover = "manual";
+  host.showPopover();
+};
+
+const demoteHost = () => {
+  if (host.matches(":popover-open")) host.hidePopover();
+  host.popover = "manual";
+  host.style.display = "none";
+  if (host.parentElement !== document.documentElement) document.documentElement.append(host);
+};
+
+const closeModalDialog = () => {
+  if (modalDialogEl?.open) modalDialogEl.close();
+  modalDialogEl = null;
+};
+
+const setPickerCursor = (enabled: boolean) => {
+  const style = document.documentElement.style;
+  if (enabled) {
+    if (!savedCursor) {
+      savedCursor = {
+        value: style.getPropertyValue("cursor"),
+        priority: style.getPropertyPriority("cursor"),
+      };
+    }
+    style.setProperty("cursor", "crosshair", "important");
+    return;
+  }
+  if (!savedCursor) return;
+  if (savedCursor.value) style.setProperty("cursor", savedCursor.value, savedCursor.priority);
+  else style.removeProperty("cursor");
+  savedCursor = undefined;
+};
+
+const clearEscapeKeyUpGuard = () => {
+  if (escapeKeyUpTimer !== undefined) {
+    clearTimeout(escapeKeyUpTimer);
+    escapeKeyUpTimer = undefined;
+  }
+  window.removeEventListener("keyup", swallowNextEscapeKeyUp, { capture: true });
+};
+
+const swallowNextEscapeKeyUp = (event: Event) => {
+  if ((event as KeyboardEvent).key !== "Escape") return;
+  stopEvent(event);
+  clearEscapeKeyUpGuard();
+};
+
+const armEscapeKeyUpGuard = () => {
+  clearEscapeKeyUpGuard();
+  window.addEventListener("keyup", swallowNextEscapeKeyUp, { capture: true });
+  escapeKeyUpTimer = setTimeout(clearEscapeKeyUpGuard, 1000);
+};
+
+const preserveAutoPopover = (event: PointerEvent) => {
+  const captureTarget =
+    host.popover === "auto" && host.matches(":popover-open")
+      ? host
+      : activeAutoPopover?.matches(":popover-open")
+        ? activeAutoPopover
+        : findOpenAutoPopover(host);
+  if (!captureTarget) return;
+  try {
+    captureTarget.setPointerCapture(event.pointerId);
+  } catch {
+    // Ignore synthetic or non-capturable pointer events.
+  }
+};
 
 // Runs on every pointer move, so it avoids `summarize` and its innerText layout cost.
 const target = (element: Element): Target => {
@@ -64,15 +193,14 @@ const target = (element: Element): Target => {
 };
 
 const hitTest = (x: number, y: number) => {
-  host.style.pointerEvents = "none";
   const element = deepestAt(x, y);
-  host.style.pointerEvents = "";
   return element && element !== host ? element : undefined;
 };
 
 // Boxes follow the page after the overlay forwards a scroll.
 const refresh = () => {
-  const { hovered, selected } = registry.get(pickerAtom);
+  const { active, hovered, selected } = registry.get(pickerAtom);
+  if (!active) return;
   // Picking is paused while the note panel is open, so only the selection follows.
   if (selected) return set({ selected: target(selected.element) });
   const under = pointer && hitTest(pointer.x, pointer.y);
@@ -86,22 +214,53 @@ const select = (element: Element | undefined) => {
     registry.set(toastAtom, "That element has no visible area. Pick another one.");
     return;
   }
-  set({ selected: candidate, hovered: undefined, error: undefined });
-  // autoFocus loses to the layer when selection comes from its own key handler.
+  const useModalDialog = findOpenModalDialog(host, element) !== null;
+  activeAutoPopover = useModalDialog ? null : findOpenAutoPopover(host, element);
+  setPickerCursor(false);
+  if (activeAutoPopover) promoteHost(activeAutoPopover);
+  else if (!useModalDialog) promoteHost();
+  set({ selected: candidate, hovered: undefined, error: undefined, useModalDialog });
   requestAnimationFrame(() => shadow.querySelector("textarea")?.focus());
 };
 
-// Stable identity, so React calls it on mount only rather than on every render.
-const focusOnMount = (layer: HTMLElement | null) => layer?.focus();
+const attachListeners = () => {
+  if (listenersAttached) return;
+  listenersAttached = true;
+  for (const type of CAPTURE_EVENTS) {
+    window.addEventListener(type, onWindowCapture, type === "wheel" ? { capture: true, passive: false } : { capture: true });
+  }
+};
+
+const detachListeners = () => {
+  if (!listenersAttached) return;
+  listenersAttached = false;
+  for (const type of CAPTURE_EVENTS) {
+    window.removeEventListener(type, onWindowCapture, { capture: true });
+  }
+};
+
 const start = () => {
   returnFocus = document.activeElement;
+  activeAutoPopover = findOpenAutoPopover(host);
+  promoteHost();
+  setPickerCursor(true);
+  attachListeners();
   registry.set(pickerAtom, { ...off, active: true });
 };
 
 const stop = () => {
-  registry.set(pickerAtom, off);
+  closeModalDialog();
+  if (returnFocus instanceof HTMLElement && returnFocus.isConnected && document.activeElement !== returnFocus) {
+    returnFocus.focus({ preventScroll: true });
+  }
+  returnFocus = null;
   pointer = undefined;
-  if (returnFocus instanceof HTMLElement && returnFocus.isConnected) returnFocus.focus();
+  activeAutoPopover = null;
+  setPickerCursor(false);
+  registry.set(pickerAtom, off);
+  detachListeners();
+  if (registry.get(toastAtom)) promoteHost();
+  else demoteHost();
 };
 
 // A save in flight keeps the draft, so a failure can still offer the note for retry.
@@ -126,76 +285,146 @@ const save = async (note: string) => {
   });
 };
 
-const handlers = {
-  pointerMove: (event: PointerEvent) => {
-    if (registry.get(pickerAtom).selected) return;
-    pointer = { x: event.clientX, y: event.clientY };
-    const element = hitTest(event.clientX, event.clientY);
-    set({ hovered: element && target(element) });
-  },
-  // Focus and text selection would otherwise move to the page.
-  pointerDown: (event: PointerEvent) => event.preventDefault(),
-  click: (event: MouseEvent) => {
-    if (!registry.get(pickerAtom).selected) select(hitTest(event.clientX, event.clientY));
-  },
-  wheel: (event: WheelEvent) => {
-    scrollFrom(registry.get(pickerAtom).hovered?.element, event.nativeEvent);
-    requestAnimationFrame(refresh);
-  },
-  keyDown: (event: KeyboardEvent) => {
-    const { hovered, selected } = registry.get(pickerAtom);
-    // Esc exits from anywhere, including the layer when focus leaves the note panel.
-    if (event.key === "Escape") return cancel();
-    if (selected) return;
-    if ((event.key === "Enter" || event.key === " ") && hovered) {
-      event.preventDefault();
-      return select(hovered.element);
-    }
-    const from = hovered?.element ?? document.body;
-    const next = hovered ? step(from, event.key, host) : from;
-    if (!next || !event.key.startsWith("Arrow")) return;
+// Stable identity so React calls it only on mount and unmount.
+const bindModalDialog = (dialog: HTMLDialogElement | null) => {
+  modalDialogEl = dialog;
+  if (!dialog) return;
+  dialog.addEventListener("cancel", (event) => {
     event.preventDefault();
-    pointer = undefined;
-    next.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-    set({ hovered: target(next) });
-  },
+    cancel();
+  });
+  if (!dialog.open) dialog.showModal();
+};
+
+const onWindowCapture = (event: Event) => {
+  const state = registry.get(pickerAtom);
+  if (!state.active) return;
+
+  // Stop focus traps (document capture/bubble, window bubble) and dismiss-on-blur handlers.
+  if (event.type === "focusin" || event.type === "focusout" || event.type === "blur") {
+    stopEvent(event, false);
+    return;
+  }
+
+  // While saving, keep underlying overlays open and preserve the draft on Escape.
+  if (state.saving) {
+    stopEvent(event, event.target !== host);
+    return;
+  }
+
+  if (state.selected) {
+    if (event.type === "keydown") {
+      const keyEvent = event as KeyboardEvent;
+      if (keyEvent.key === "Escape") {
+        stopEvent(event);
+        armEscapeKeyUpGuard();
+        cancel();
+        return;
+      }
+      if (event.target === host) {
+        if (keyEvent.key === "Enter" && !keyEvent.shiftKey && shadow.activeElement?.localName === "textarea") {
+          stopEvent(event);
+          shadow.querySelector("form")?.requestSubmit();
+          return;
+        }
+        // Let native typing and button activation work while blocking page capture-phase shortcuts.
+        stopEvent(event, false);
+        return;
+      }
+      stopEvent(event);
+      return;
+    }
+    if (event.target === host) {
+      // Let native NotePanel controls run while blocking document capture-phase outside-click handlers.
+      stopEvent(event, false);
+      return;
+    }
+    if (event.type === "pointerdown") preserveAutoPopover(event as PointerEvent);
+    stopEvent(event);
+    return;
+  }
+
+  switch (event.type) {
+    case "pointermove": {
+      const pointerEvent = event as PointerEvent;
+      stopEvent(event);
+      pointer = { x: pointerEvent.clientX, y: pointerEvent.clientY };
+      const element = hitTest(pointerEvent.clientX, pointerEvent.clientY);
+      set({ hovered: element && target(element) });
+      return;
+    }
+    case "pointerdown":
+      preserveAutoPopover(event as PointerEvent);
+      stopEvent(event);
+      return;
+    case "click": {
+      const mouseEvent = event as MouseEvent;
+      stopEvent(event);
+      select(hitTest(mouseEvent.clientX, mouseEvent.clientY));
+      return;
+    }
+    case "wheel": {
+      const wheelEvent = event as WheelEvent;
+      stopEvent(event);
+      scrollFrom(state.hovered?.element ?? findOpenModalDialog(host) ?? undefined, wheelEvent);
+      requestAnimationFrame(refresh);
+      return;
+    }
+    case "keydown": {
+      const keyEvent = event as KeyboardEvent;
+      stopEvent(event);
+      if (keyEvent.key === "Escape") {
+        armEscapeKeyUpGuard();
+        cancel();
+        return;
+      }
+      if ((keyEvent.key === "Enter" || keyEvent.key === " ") && state.hovered) {
+        select(state.hovered.element);
+        return;
+      }
+      const from = state.hovered?.element ?? findOpenModalDialog(host) ?? document.body;
+      const next = state.hovered ? step(from, keyEvent.key, host) : from;
+      if (!next || !keyEvent.key.startsWith("Arrow")) return;
+      pointer = undefined;
+      next.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      set({ hovered: target(next) });
+      return;
+    }
+    default:
+      stopEvent(event);
+  }
 };
 
 const Overlay = () => {
-  const { active, hovered, selected, saving, error } = useAtomValue(pickerAtom);
+  const { active, hovered, selected, saving, error, useModalDialog } = useAtomValue(pickerAtom);
   const toast = useAtomValue(toastAtom);
+  const noteOverlay = selected && (
+    <>
+      {!saving && <Selection rect={selected.visible} />}
+      <NotePanel
+        name={selected.name}
+        size={selected.size}
+        saving={saving}
+        error={error}
+        onSave={(note) => void save(note)}
+        onCancel={cancel}
+      />
+    </>
+  );
   return (
     <>
-      {active && !saving && (
-        <div
-          data-layer
-          ref={focusOnMount}
-          tabIndex={0}
-          role="application"
-          aria-label="Element picker. Arrow keys move, Enter selects, Escape exits."
-          {...stylex.props(overlayStyles.layer, selected && overlayStyles.idle)}
-          onPointerMove={handlers.pointerMove}
-          onPointerDown={handlers.pointerDown}
-          onClick={handlers.click}
-          onWheel={handlers.wheel}
-          onKeyDown={handlers.keyDown}
-        />
-      )}
       {active && !selected && <PickerHint />}
       {active && hovered && <Inspect rect={hovered.visible} box={hovered.box} name={hovered.name} size={hovered.size} />}
-      {selected && !saving && <Selection rect={selected.visible} />}
-      {selected && (
-        <NotePanel
-          name={selected.name}
-          size={selected.size}
-          saving={saving}
-          error={error}
-          onSave={(note) => void save(note)}
-          onCancel={cancel}
-        />
-      )}
+      {noteOverlay &&
+        (useModalDialog ? (
+          <dialog ref={bindModalDialog} {...stylex.props(overlayStyles.dialog)}>
+            {noteOverlay}
+          </dialog>
+        ) : (
+          noteOverlay
+        ))}
       <div role="status" {...stylex.props(overlayStyles.srOnly)}>
-        {active && hovered && !selected ? hovered.label : ""}
+        {active && !selected ? (hovered ? hovered.label : activationAnnouncement) : ""}
       </div>
       {toast && !saving && <Toast message={toast} />}
     </>
@@ -215,7 +444,14 @@ else {
     </RegistryContext.Provider>,
   );
   registry.subscribe(toastAtom, (message) => {
-    if (message) setTimeout(() => registry.get(toastAtom) === message && registry.set(toastAtom, undefined), 3000);
+    if (message) {
+      if (!registry.get(pickerAtom).active && (!host.matches(":popover-open") || host.popover !== "manual")) {
+        promoteHost();
+      }
+      setTimeout(() => registry.get(toastAtom) === message && registry.set(toastAtom, undefined), 3000);
+    } else if (!registry.get(pickerAtom).active) {
+      demoteHost();
+    }
   });
   globalThis.uiAnnotatorToggle = () => (registry.get(pickerAtom).active ? cancel() : start());
   start();

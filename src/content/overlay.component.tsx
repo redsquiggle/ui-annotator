@@ -25,10 +25,22 @@ const inspect = {
 };
 const px = (edges: Edges) => edges.map((width) => `${width}px`).join(" ");
 
-/** Shared with the content script's picker layer and live region. */
+/** Shared with the content script's modal dialog wrapper and live region. */
 export const overlayStyles = stylex.create({
-  layer: { position: "fixed", inset: 0, cursor: "crosshair", outline: "none" },
-  idle: { cursor: "default" },
+  dialog: {
+    position: "fixed",
+    inset: 0,
+    width: "100vw",
+    height: "100vh",
+    maxWidth: "none",
+    maxHeight: "none",
+    margin: 0,
+    padding: 0,
+    border: 0,
+    backgroundColor: "transparent",
+    overflow: "visible",
+    pointerEvents: "none",
+  },
   srOnly: { position: "absolute", width: 1, height: 1, overflow: "hidden", clipPath: "inset(50%)" },
 });
 
@@ -120,6 +132,7 @@ const styles = stylex.create({
     padding: 12,
     display: "grid",
     gap: 8,
+    pointerEvents: "auto",
     borderRadius: 8,
     backgroundColor: "white",
     color: "#111827",
