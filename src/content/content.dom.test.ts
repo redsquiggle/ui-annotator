@@ -172,6 +172,8 @@ type FakeNode = {
   matchesSet: Set<string>;
   shadow?: FakeShadow;
   popoverTargetElement?: FakeNode | null;
+  assignedSlot?: FakeNode | null;
+  assignedElements?: () => Array<FakeNode>;
   matches: (selector: string) => boolean;
   getRootNode: () => FakeDoc | FakeShadow;
 };
@@ -494,6 +496,115 @@ test("inaccessibleFrameShields pairs each inaccessible frame with its enclosing 
       expect(soloFrame.localName).toBe("iframe");
       expect(frameA.localName).toBe("iframe");
       expect(frameB.localName).toBe("iframe");
+    },
+  );
+});
+
+test("inaccessibleFrameShields follows open, closed, wrapped, forwarded, and framed slots into shadow dialog:modal", async () => {
+  const topDoc = makeFakeDoc();
+  const skip = makeFakeElement(topDoc, "ui-annotator");
+
+  // 1. Open shadow root dialog projecting a light-DOM iframe (assignedSlot populated).
+  const openHost = makeFakeElement(topDoc, "my-open-modal");
+  const openShadow = attachFakeShadow(topDoc, openHost);
+  const openDlg = makeFakeElement(topDoc, "dialog", { shadowRoot: openShadow, matches: ["dialog:modal", ":modal"] });
+  const openSlot = makeFakeElement(topDoc, "slot", { parent: openDlg, shadowRoot: openShadow, matches: ["slot"] });
+  const openFrame = Object.assign(makeFakeElement(topDoc, "iframe", { parent: openHost }), {
+    assignedSlot: openSlot,
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 10, top: 12, width: 40, height: 30 }),
+  });
+
+  // 2. Closed shadow root dialog projecting both a direct iframe and a wrapped subtree (assignedSlot is null).
+  const closedHost = makeFakeElement(topDoc, "my-closed-modal");
+  const closedShadow = attachFakeShadow(topDoc, closedHost);
+  const closedDlg = makeFakeElement(topDoc, "dialog", { shadowRoot: closedShadow, matches: ["dialog:modal", ":modal"] });
+  const closedAssigned: Array<FakeNode> = [];
+  Object.assign(
+    makeFakeElement(topDoc, "slot", { parent: closedDlg, shadowRoot: closedShadow, matches: ["slot"] }),
+    { assignedElements: () => closedAssigned },
+  );
+  const closedDirectFrame = Object.assign(makeFakeElement(topDoc, "iframe", { parent: closedHost }), {
+    assignedSlot: null,
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 20, top: 22, width: 50, height: 35 }),
+  });
+  const closedWrapper = makeFakeElement(topDoc, "div", { parent: closedHost });
+  const closedWrappedFrame = Object.assign(makeFakeElement(topDoc, "iframe", { parent: closedWrapper }), {
+    assignedSlot: null,
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 30, top: 32, width: 60, height: 45 }),
+  });
+
+  // 3. Same-origin iframe slotted into closed shadow dialog, containing an inaccessible child iframe.
+  const innerDoc = makeFakeDoc();
+  const sameOriginHostFrame = Object.assign(makeFakeElement(topDoc, "iframe", { parent: closedHost }), {
+    assignedSlot: null,
+    contentDocument: innerDoc,
+    clientLeft: 0,
+    clientTop: 0,
+    getBoundingClientRect: () => ({ left: 5, top: 6, width: 200, height: 100 }),
+  });
+  Object.assign(innerDoc, { defaultView: { frameElement: sameOriginHostFrame } });
+  const innerHtml = makeFakeElement(innerDoc, "html");
+  const nestedInaccessibleFrame = Object.assign(makeFakeElement(innerDoc, "iframe", { parent: innerHtml }), {
+    assignedSlot: null,
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 10, top: 15, width: 70, height: 40 }),
+  });
+
+  // 4. Forwarded slot: closed outer dialog slot receives a slot from a closed inner shadow root.
+  const outerFwdHost = makeFakeElement(topDoc, "my-outer-modal");
+  const outerFwdShadow = attachFakeShadow(topDoc, outerFwdHost);
+  const outerFwdDlg = makeFakeElement(topDoc, "dialog", { shadowRoot: outerFwdShadow, matches: ["dialog:modal", ":modal"] });
+  const outerAssigned: Array<FakeNode> = [];
+  const outerFwdSlot = Object.assign(
+    makeFakeElement(topDoc, "slot", { parent: outerFwdDlg, shadowRoot: outerFwdShadow, matches: ["slot"] }),
+    { assignedElements: () => outerAssigned },
+  );
+  const innerFwdHost = makeFakeElement(topDoc, "my-inner-shell");
+  const innerFwdShadow = attachFakeShadow(topDoc, innerFwdHost);
+  const innerFwdOuterRef = makeFakeElement(topDoc, "my-outer-ref", { shadowRoot: innerFwdShadow });
+  innerFwdOuterRef.shadow = outerFwdShadow;
+  const innerFwdAssigned: Array<FakeNode> = [];
+  const innerFwdSlot = Object.assign(
+    makeFakeElement(topDoc, "slot", { parent: innerFwdOuterRef, shadowRoot: innerFwdShadow, matches: ["slot"] }),
+    { assignedElements: () => innerFwdAssigned },
+  );
+  outerAssigned.push(innerFwdSlot);
+  const forwardedFrame = Object.assign(makeFakeElement(topDoc, "iframe", { parent: innerFwdHost }), {
+    assignedSlot: null,
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 40, top: 44, width: 80, height: 50 }),
+  });
+  innerFwdAssigned.push(forwardedFrame);
+
+  closedAssigned.push(closedDirectFrame, closedWrapper, sameOriginHostFrame);
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      getComputedStyle: () => ({ paddingLeft: "0px", paddingTop: "0px" }),
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: FakeNode) => element.shadow ?? null,
+        },
+      },
+    },
+    async () => {
+      const shields = inaccessibleFrameShields(topDoc as unknown as Document, skip as unknown as Element);
+      expect(shields).toEqual([
+        { rect: { x: 10, y: 12, width: 40, height: 30 }, modalDialog: openDlg as unknown as Element },
+        { rect: { x: 20, y: 22, width: 50, height: 35 }, modalDialog: closedDlg as unknown as Element },
+        { rect: { x: 30, y: 32, width: 60, height: 45 }, modalDialog: closedDlg as unknown as Element },
+        { rect: { x: 15, y: 21, width: 70, height: 40 }, modalDialog: closedDlg as unknown as Element },
+        { rect: { x: 40, y: 44, width: 80, height: 50 }, modalDialog: outerFwdDlg as unknown as Element },
+      ]);
+      expect(openFrame.localName).toBe("iframe");
+      expect(closedWrappedFrame.localName).toBe("iframe");
+      expect(nestedInaccessibleFrame.localName).toBe("iframe");
+      expect(outerFwdSlot.localName).toBe("slot");
     },
   );
 });

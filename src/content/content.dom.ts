@@ -212,12 +212,23 @@ export const allFrameElements = (
 
 export type FrameShield = { readonly rect: Rect; readonly modalDialog: Element | null };
 
+const assignedSlotOf = (node: Element): Element | null => {
+  if (node.assignedSlot) return node.assignedSlot;
+  const parent = node.parentElement;
+  const parentShadow = parent ? shadowOf(parent) : null;
+  if (!parentShadow) return null;
+  for (const slot of parentShadow.querySelectorAll("slot")) {
+    if ((slot as HTMLSlotElement).assignedElements().includes(node)) return slot;
+  }
+  return null;
+};
+
 const enclosingModalDialog = (element: Element, skip?: Element): Element | null => {
   for (let node: Element | null = element; node; ) {
     if (node.ownerDocument === document && node !== skip && node.localName === "dialog" && node.matches(":modal")) {
       return node;
     }
-    node = node.parentElement ?? hostOf(node);
+    node = assignedSlotOf(node) ?? node.parentElement ?? hostOf(node);
   }
   return null;
 };

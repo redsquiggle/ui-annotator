@@ -949,4 +949,80 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
       },
     );
   });
+
+  test("shadow-root native modal <dialog> shields slotted sandboxed iframes in open and closed shadow roots", async () => {
+    await withPage(
+      "/slotted-shadow-modal-shields",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:20px;">
+          <my-open-modal id="open-modal">
+            <iframe id="sb-open" sandbox="allow-scripts" srcdoc="<button id='btn-open' style='width:140px;height:60px;'>Open</button><script>document.getElementById('btn-open').addEventListener('click',()=>parent.postMessage('hit-open','*'))</script>" style="width:180px;height:90px;border:2px solid #555;"></iframe>
+          </my-open-modal>
+          <my-closed-modal id="closed-modal">
+            <iframe id="sb-closed" sandbox="allow-scripts" srcdoc="<button id='btn-closed' style='width:140px;height:60px;'>Closed</button><script>document.getElementById('btn-closed').addEventListener('click',()=>parent.postMessage('hit-closed','*'))</script>" style="width:180px;height:90px;border:2px solid #555;"></iframe>
+          </my-closed-modal>
+          <script>
+            window.hits = { open: 0, closed: 0 };
+            window.addEventListener("message", (e) => {
+              if (e.data === "hit-open") window.hits.open++;
+              if (e.data === "hit-closed") window.hits.closed++;
+            });
+
+            const openRoot = document.getElementById("open-modal").attachShadow({ mode: "open" });
+            openRoot.innerHTML = '<dialog style="width:260px;height:140px;padding:16px;inset:40px auto auto 40px;"><slot></slot></dialog>';
+            window.__openDlg = openRoot.querySelector("dialog");
+
+            const closedRoot = document.getElementById("closed-modal").attachShadow({ mode: "closed" });
+            closedRoot.innerHTML = '<dialog style="width:260px;height:140px;padding:16px;inset:120px auto auto 180px;"><slot></slot></dialog>';
+            window.__closedDlg = closedRoot.querySelector("dialog");
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        const countShieldHosts = async (modalId: string) =>
+          page.evaluate((id) => {
+            const host = document.getElementById(id)!;
+            const root = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+            return {
+              inShadow: root.querySelectorAll("ui-annotator-shields").length,
+              inDoc: document.querySelectorAll("ui-annotator-shields").length,
+            };
+          }, modalId);
+
+        // 1. Open shadow root modal projecting a sandboxed iframe via <slot>.
+        await page.evaluate(() => (window as unknown as { __openDlg: HTMLDialogElement }).__openDlg.showModal());
+        await page.waitForTimeout(80);
+        await injectPicker(page);
+        expect((await countShieldHosts("open-modal")).inShadow).toBe(1);
+        await clickCenterOf(page, "#sb-open");
+        expect(await page.evaluate(() => (window as unknown as { hits: { open: number; closed: number } }).hits)).toEqual({
+          open: 0,
+          closed: 0,
+        });
+        expect((await getOverlayState(page))?.hasModalDialog).toBe(true);
+        expect((await getOverlayState(page))?.formText).toContain("iframe#sb-open");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+        expect(await countShieldHosts("open-modal")).toEqual({ inShadow: 0, inDoc: 0 });
+        await page.evaluate(() => (window as unknown as { __openDlg: HTMLDialogElement }).__openDlg.close());
+
+        // 2. Closed shadow root modal projecting a sandboxed iframe via <slot>.
+        await page.evaluate(() => (window as unknown as { __closedDlg: HTMLDialogElement }).__closedDlg.showModal());
+        await page.waitForTimeout(80);
+        await injectPicker(page);
+        expect((await countShieldHosts("closed-modal")).inShadow).toBe(1);
+        await clickCenterOf(page, "#sb-closed");
+        expect(await page.evaluate(() => (window as unknown as { hits: { open: number; closed: number } }).hits)).toEqual({
+          open: 0,
+          closed: 0,
+        });
+        expect((await getOverlayState(page))?.hasModalDialog).toBe(true);
+        expect((await getOverlayState(page))?.formText).toContain("iframe#sb-closed");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+        expect(await countShieldHosts("closed-modal")).toEqual({ inShadow: 0, inDoc: 0 });
+      },
+    );
+  });
 });
