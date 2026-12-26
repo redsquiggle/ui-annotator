@@ -36,6 +36,18 @@ const frameOrigin = (frame: Element) => {
   };
 };
 
+/** Offset from `doc`'s viewport origin to the top viewport origin, across nested same-origin frames. */
+export const frameViewportOffset = (doc: Document) => {
+  let x = 0;
+  let y = 0;
+  for (let frame = frameOf(doc); frame; frame = frameOf(frame.ownerDocument)) {
+    const offset = frameOrigin(frame);
+    x += offset.x;
+    y += offset.y;
+  }
+  return { x, y };
+};
+
 /** The deepest element at a top-viewport point, through same-origin frames and shadow roots. */
 export const deepestAt = (x: number, y: number) => {
   let root: Document | ShadowRoot = document;
@@ -106,6 +118,110 @@ const topDocumentAncestor = <T extends Element>(
   return null;
 };
 
+const collectMatchesInTree = <T extends Element>(
+  root: Document | ShadowRoot,
+  selector: string,
+  match: (element: Element) => element is T,
+  skip: Element,
+  out: Array<T>,
+) => {
+  for (const element of root.querySelectorAll(selector)) {
+    if (match(element) && element !== skip) out.push(element);
+  }
+  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+  if (!doc?.createTreeWalker) return;
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node as Element;
+    if (element === skip) continue;
+    const shadow = shadowOf(element);
+    if (!shadow) continue;
+    collectMatchesInTree(shadow, selector, match, skip, out);
+  }
+};
+
+const collectPopoverTargets = (
+  root: Document | ShadowRoot,
+  openSet: Set<HTMLElement>,
+  skip: Element,
+  hasChild: Set<HTMLElement>,
+) => {
+  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+  if (!doc?.createTreeWalker) return;
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node as Element;
+    if (element === skip) continue;
+    const target = (element as { popoverTargetElement?: Element | null }).popoverTargetElement;
+    if (target && openSet.has(target as HTMLElement)) {
+      const owner = topDocumentAncestor(element, (el): el is HTMLElement => openSet.has(el as HTMLElement));
+      if (owner && owner !== target) hasChild.add(owner);
+    }
+    const shadow = shadowOf(element);
+    if (shadow) collectPopoverTargets(shadow, openSet, skip, hasChild);
+  }
+};
+
+/** Same-origin accessible frame documents reachable from `root` (including shadow roots). */
+export const accessibleFrameDocuments = (root: Document | ShadowRoot = document, skip?: Element): Array<Document> => {
+  const frames: Array<Document> = [];
+  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+  if (!doc?.createTreeWalker) return frames;
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node as Element;
+    if (element === skip) continue;
+    if (isFrame(element)) {
+      try {
+        const inner = frameDocument(element);
+        if (inner && inner !== doc) {
+          frames.push(inner);
+          frames.push(...accessibleFrameDocuments(inner, skip));
+        }
+      } catch {
+        // Cross-origin frame: inaccessible.
+      }
+      continue;
+    }
+    const shadow = shadowOf(element);
+    if (shadow) frames.push(...accessibleFrameDocuments(shadow, skip));
+  }
+  return frames;
+};
+
+/** Viewport rects (in top CSS px) of cross-origin/sandboxed frames that cannot host capture listeners. */
+export const inaccessibleFrameRects = (root: Document | ShadowRoot = document, skip?: Element): Array<Rect> => {
+  const rects: Array<Rect> = [];
+  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+  if (!doc?.createTreeWalker) return rects;
+  const offset = frameViewportOffset(doc);
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node as Element;
+    if (element === skip) continue;
+    if (isFrame(element)) {
+      let inner: Document | null = null;
+      try {
+        inner = frameDocument(element);
+      } catch {
+        inner = null;
+      }
+      if (inner && inner !== doc) {
+        rects.push(...inaccessibleFrameRects(inner, skip));
+      } else {
+        const box = element.getBoundingClientRect();
+        if (box.width > 0 && box.height > 0) {
+          rects.push({ x: box.left + offset.x, y: box.top + offset.y, width: box.width, height: box.height });
+        }
+      }
+      continue;
+    }
+    const shadow = shadowOf(element);
+    if (shadow) rects.push(...inaccessibleFrameRects(shadow, skip));
+  }
+  return rects;
+};
+
 /** Open native modal `<dialog>` in the top document (or its shadow roots), skipping `skip`. */
 export const findOpenModalDialog = (skip: Element, preferred?: Element): Element | null => {
   const ancestor = topDocumentAncestor(preferred, (el): el is Element => isOpenModalDialog(el, skip));
@@ -116,10 +232,24 @@ export const findOpenModalDialog = (skip: Element, preferred?: Element): Element
 };
 
 /** Topmost open native `popover="auto"` in the top document (or its shadow roots), skipping `skip`. */
-export const findOpenAutoPopover = (skip: Element, preferred?: Element): HTMLElement | null => {
-  const ancestor = topDocumentAncestor(preferred, (el): el is HTMLElement => isOpenAutoPopover(el, skip));
-  if (ancestor) return ancestor;
-  return lastMatchInTree(document, ":popover-open", (el): el is HTMLElement => isOpenAutoPopover(el, skip), skip);
+export const findOpenAutoPopover = (skip: Element, _preferred?: Element): HTMLElement | null => {
+  const open: Array<HTMLElement> = [];
+  collectMatchesInTree(document, ":popover-open", (el): el is HTMLElement => isOpenAutoPopover(el, skip), skip, open);
+  if (open.length === 0) return null;
+  if (open.length === 1) return open[0] ?? null;
+
+  // Popover API guarantees simultaneously open `auto` popovers form one stack.
+  // Never short-circuit on `preferred`'s ancestor, or `showPopover({ source: ancestor })`
+  // will dismiss an open submenu. Follow `popoverTargetElement` edges to handle submenus
+  // declared earlier in DOM order, then break ties by tree order.
+  const openSet = new Set(open);
+  const hasChild = new Set<HTMLElement>();
+  collectPopoverTargets(document, openSet, skip, hasChild);
+  for (let i = open.length - 1; i >= 0; i--) {
+    const candidate = open[i]!;
+    if (!hasChild.has(candidate)) return candidate;
+  }
+  return open[open.length - 1] ?? null;
 };
 
 const intersect = (a: Rect, b: Rect): Rect => {

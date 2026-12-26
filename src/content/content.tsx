@@ -5,12 +5,15 @@ import { createRoot } from "react-dom/client";
 
 import type { Rect } from "../grab/grab.models.ts";
 import {
+  accessibleFrameDocuments,
   type BoxModel,
   boxModel,
   deepestAt,
   findOpenAutoPopover,
   findOpenModalDialog,
+  frameViewportOffset,
   geometry,
+  inaccessibleFrameRects,
   saveGrab,
   scrollFrom,
   step,
@@ -37,6 +40,7 @@ type Picker = {
   readonly saving: boolean;
   readonly error?: string | undefined;
   readonly useModalDialog: boolean;
+  readonly frameShields: ReadonlyArray<Rect>;
 };
 
 declare global {
@@ -68,7 +72,7 @@ const CAPTURE_EVENTS = [
 const supportsPopoverSource = typeof ToggleEvent !== "undefined" && "source" in ToggleEvent.prototype;
 const activationAnnouncement = "Element picker active. Click an element, or use arrow keys and Enter. Esc exits.";
 
-const off: Picker = { active: false, saving: false, useModalDialog: false };
+const off: Picker = { active: false, saving: false, useModalDialog: false, frameShields: [] };
 // Kept alive: the controller writes them before React mounts and subscribes.
 const pickerAtom = Atom.make<Picker>(off).pipe(Atom.keepAlive);
 const toastAtom = Atom.make<string | undefined>(undefined).pipe(Atom.keepAlive);
@@ -85,6 +89,7 @@ let returnFocus: Element | null = null;
 let activeAutoPopover: HTMLElement | null = null;
 let modalDialogEl: HTMLDialogElement | null = null;
 let listenersAttached = false;
+const frameListeners = new Map<Window, (event: Event) => void>();
 let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
 let savedCursor: { value: string; priority: string } | undefined;
 
@@ -193,8 +198,17 @@ const target = (element: Element): Target => {
 };
 
 const hitTest = (x: number, y: number) => {
-  const element = deepestAt(x, y);
-  return element && element !== host ? element : undefined;
+  const shields = Array.from(shadow.querySelectorAll<HTMLElement>("[data-frame-shield]"));
+  const previous = shields.map((shield) => shield.style.pointerEvents);
+  for (const shield of shields) shield.style.pointerEvents = "none";
+  try {
+    const element = deepestAt(x, y);
+    return element && element !== host ? element : undefined;
+  } finally {
+    shields.forEach((shield, i) => {
+      shield.style.pointerEvents = previous[i] ?? "";
+    });
+  }
 };
 
 // Boxes follow the page after the overlay forwards a scroll.
@@ -204,7 +218,10 @@ const refresh = () => {
   // Picking is paused while the note panel is open, so only the selection follows.
   if (selected) return set({ selected: target(selected.element) });
   const under = pointer && hitTest(pointer.x, pointer.y);
-  set({ hovered: under ? target(under) : hovered && target(hovered.element) });
+  set({
+    hovered: under ? target(under) : hovered && target(hovered.element),
+    frameShields: inaccessibleFrameRects(document, host),
+  });
 };
 
 const select = (element: Element | undefined) => {
@@ -223,29 +240,85 @@ const select = (element: Element | undefined) => {
   requestAnimationFrame(() => shadow.querySelector("textarea")?.focus());
 };
 
+const addCaptureListeners = (win: Window, handler: (event: Event) => void) => {
+  for (const type of CAPTURE_EVENTS) {
+    win.addEventListener(type, handler, type === "wheel" ? { capture: true, passive: false } : { capture: true });
+  }
+};
+
+const removeCaptureListeners = (win: Window, handler: (event: Event) => void) => {
+  for (const type of CAPTURE_EVENTS) {
+    win.removeEventListener(type, handler, { capture: true });
+  }
+};
+
+const detachFrameWindow = (win: Window) => {
+  const handler = frameListeners.get(win);
+  if (!handler) return;
+  frameListeners.delete(win);
+  try {
+    removeCaptureListeners(win, handler);
+  } catch {
+    // Frame may already be detached or navigated cross-origin.
+  }
+};
+
+const makeFrameCaptureHandler = (win: Window) => (event: Event) => {
+  let offset: { x: number; y: number };
+  try {
+    offset = frameViewportOffset(win.document);
+  } catch {
+    detachFrameWindow(win);
+    return;
+  }
+  handleCaptureEvent(event, offset);
+};
+
+const syncFrameListeners = () => {
+  if (!listenersAttached) return;
+  const activeWindows = new Set<Window>();
+  for (const doc of accessibleFrameDocuments(document, host)) {
+    const win = doc.defaultView;
+    if (!win || win === window) continue;
+    activeWindows.add(win);
+    if (frameListeners.has(win)) continue;
+    const handler = makeFrameCaptureHandler(win);
+    try {
+      addCaptureListeners(win, handler);
+      frameListeners.set(win, handler);
+    } catch {
+      // Cross-origin or closed frame.
+    }
+  }
+  for (const win of Array.from(frameListeners.keys())) {
+    if (!activeWindows.has(win)) detachFrameWindow(win);
+  }
+};
+
+const onWindowCapture = (event: Event) => handleCaptureEvent(event, { x: 0, y: 0 });
+
 const attachListeners = () => {
   if (listenersAttached) return;
   listenersAttached = true;
-  for (const type of CAPTURE_EVENTS) {
-    window.addEventListener(type, onWindowCapture, type === "wheel" ? { capture: true, passive: false } : { capture: true });
-  }
+  addCaptureListeners(window, onWindowCapture);
+  syncFrameListeners();
 };
 
 const detachListeners = () => {
   if (!listenersAttached) return;
   listenersAttached = false;
-  for (const type of CAPTURE_EVENTS) {
-    window.removeEventListener(type, onWindowCapture, { capture: true });
-  }
+  removeCaptureListeners(window, onWindowCapture);
+  for (const win of Array.from(frameListeners.keys())) detachFrameWindow(win);
 };
 
 const start = () => {
   returnFocus = document.activeElement;
-  activeAutoPopover = findOpenAutoPopover(host);
-  promoteHost();
+  const openModal = findOpenModalDialog(host) !== null;
+  activeAutoPopover = openModal ? null : findOpenAutoPopover(host);
+  promoteHost(activeAutoPopover);
   setPickerCursor(true);
   attachListeners();
-  registry.set(pickerAtom, { ...off, active: true });
+  registry.set(pickerAtom, { ...off, active: true, frameShields: inaccessibleFrameRects(document, host) });
 };
 
 const stop = () => {
@@ -296,7 +369,23 @@ const bindModalDialog = (dialog: HTMLDialogElement | null) => {
   if (!dialog.open) dialog.showModal();
 };
 
-const onWindowCapture = (event: Event) => {
+const noteTabStops = () =>
+  Array.from(shadow.querySelectorAll<HTMLElement>("textarea:not([disabled]), button:not([disabled])"));
+
+const cycleNoteFocus = (backwards: boolean) => {
+  const stops = noteTabStops();
+  if (stops.length === 0) return;
+  const current = shadow.activeElement instanceof HTMLElement ? stops.indexOf(shadow.activeElement) : -1;
+  const nextIndex =
+    current === -1
+      ? backwards
+        ? stops.length - 1
+        : 0
+      : (current + (backwards ? -1 : 1) + stops.length) % stops.length;
+  stops[nextIndex]?.focus();
+};
+
+const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
   const state = registry.get(pickerAtom);
   if (!state.active) return;
 
@@ -319,6 +408,11 @@ const onWindowCapture = (event: Event) => {
         stopEvent(event);
         armEscapeKeyUpGuard();
         cancel();
+        return;
+      }
+      if (keyEvent.key === "Tab") {
+        stopEvent(event);
+        cycleNoteFocus(keyEvent.shiftKey);
         return;
       }
       if (event.target === host) {
@@ -348,8 +442,9 @@ const onWindowCapture = (event: Event) => {
     case "pointermove": {
       const pointerEvent = event as PointerEvent;
       stopEvent(event);
-      pointer = { x: pointerEvent.clientX, y: pointerEvent.clientY };
-      const element = hitTest(pointerEvent.clientX, pointerEvent.clientY);
+      syncFrameListeners();
+      pointer = { x: pointerEvent.clientX + offset.x, y: pointerEvent.clientY + offset.y };
+      const element = hitTest(pointer.x, pointer.y);
       set({ hovered: element && target(element) });
       return;
     }
@@ -360,7 +455,7 @@ const onWindowCapture = (event: Event) => {
     case "click": {
       const mouseEvent = event as MouseEvent;
       stopEvent(event);
-      select(hitTest(mouseEvent.clientX, mouseEvent.clientY));
+      select(hitTest(mouseEvent.clientX + offset.x, mouseEvent.clientY + offset.y));
       return;
     }
     case "wheel": {
@@ -396,7 +491,7 @@ const onWindowCapture = (event: Event) => {
 };
 
 const Overlay = () => {
-  const { active, hovered, selected, saving, error, useModalDialog } = useAtomValue(pickerAtom);
+  const { active, hovered, selected, saving, error, useModalDialog, frameShields } = useAtomValue(pickerAtom);
   const toast = useAtomValue(toastAtom);
   const noteOverlay = selected && (
     <>
@@ -413,6 +508,12 @@ const Overlay = () => {
   );
   return (
     <>
+      {active &&
+        !selected &&
+        !saving &&
+        frameShields.map((rect, index) => (
+          <div key={index} data-frame-shield {...stylex.props(overlayStyles.frameShield(rect))} />
+        ))}
       {active && !selected && <PickerHint />}
       {active && hovered && <Inspect rect={hovered.visible} box={hovered.box} name={hovered.name} size={hovered.size} />}
       {noteOverlay &&

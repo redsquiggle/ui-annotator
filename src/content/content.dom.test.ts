@@ -2,7 +2,13 @@ import { expect, test } from "bun:test";
 import { Schema } from "effect";
 
 import { GrabRequest } from "../grab/grab.models.ts";
-import { findOpenAutoPopover, findOpenModalDialog, probeAttribute, saveGrab } from "./content.dom.ts";
+import {
+  findOpenAutoPopover,
+  findOpenModalDialog,
+  frameViewportOffset,
+  probeAttribute,
+  saveGrab,
+} from "./content.dom.ts";
 
 const withGlobals = async (overrides: Record<string, unknown>, run: () => Promise<void>) => {
   const previous = Object.entries(overrides).map(([key]) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
@@ -161,6 +167,7 @@ type FakeNode = {
   ownerDocument: FakeDoc | null;
   matchesSet: Set<string>;
   shadow?: FakeShadow;
+  popoverTargetElement?: FakeNode | null;
   matches: (selector: string) => boolean;
   getRootNode: () => FakeDoc | FakeShadow;
 };
@@ -205,6 +212,7 @@ const makeFakeElement = (
     parent?: FakeNode;
     shadowRoot?: FakeShadow;
     popover?: string | null;
+    popoverTargetElement?: FakeNode | null;
     matches?: Array<string>;
   } = {},
 ): FakeNode => {
@@ -214,6 +222,7 @@ const makeFakeElement = (
     namespaceURI: "http://www.w3.org/1999/xhtml",
     nodeType: 1,
     popover: options.popover ?? null,
+    popoverTargetElement: options.popoverTargetElement ?? null,
     parentElement: options.parent ?? null,
     ownerDocument: doc,
     matchesSet,
@@ -276,18 +285,14 @@ test("findOpenModalDialog locates top-document and shadow modal dialogs while sk
   );
 });
 
-test("findOpenAutoPopover prefers the innermost open popover=auto ancestor and ignores manual popovers and skip", async () => {
+test("findOpenAutoPopover returns the deepest open popover=auto for nested and source-linked submenus", async () => {
   const topDoc = makeFakeDoc();
   const skip = makeFakeElement(topDoc, "ui-annotator", { popover: "auto", matches: [":popover-open"] });
   const outer = makeFakeElement(topDoc, "div", { popover: "auto", matches: [":popover-open"] });
+  const outerButton = makeFakeElement(topDoc, "button", { parent: outer });
   const inner = makeFakeElement(topDoc, "div", { parent: outer, popover: "auto", matches: [":popover-open"] });
-  const innerButton = makeFakeElement(topDoc, "button", { parent: inner });
   const manual = makeFakeElement(topDoc, "div", { parent: inner, popover: "manual", matches: [":popover-open"] });
   const manualButton = makeFakeElement(topDoc, "button", { parent: manual });
-
-  const shadowHost = makeFakeElement(topDoc, "my-menu");
-  const shadow = attachFakeShadow(topDoc, shadowHost);
-  const shadowPop = makeFakeElement(topDoc, "div", { shadowRoot: shadow, popover: "auto", matches: [":popover-open"] });
 
   await withGlobals(
     {
@@ -300,13 +305,83 @@ test("findOpenAutoPopover prefers the innermost open popover=auto ancestor and i
       },
     },
     async () => {
-      expect(findOpenAutoPopover(skip as unknown as Element, innerButton as unknown as Element)).toBe(
+      // Picking in the parent menu must still return the open nested submenu (F3).
+      expect(findOpenAutoPopover(skip as unknown as Element, outerButton as unknown as Element)).toBe(
         inner as unknown as HTMLElement,
       );
       expect(findOpenAutoPopover(skip as unknown as Element, manualButton as unknown as Element)).toBe(
         inner as unknown as HTMLElement,
       );
-      expect(findOpenAutoPopover(skip as unknown as Element)).toBe(shadowPop as unknown as HTMLElement);
+
+      // A sibling submenu after the parent in DOM order (e.g. showPopover({ source: outer })) wins.
+      const siblingSub = makeFakeElement(topDoc, "div", { popover: "auto", matches: [":popover-open"] });
+      expect(findOpenAutoPopover(skip as unknown as Element, outerButton as unknown as Element)).toBe(
+        siblingSub as unknown as HTMLElement,
+      );
+
+      // A shadow-DOM open auto popover is also discovered while skipping host and manual popovers.
+      const shadowHost = makeFakeElement(topDoc, "my-menu");
+      const shadow = attachFakeShadow(topDoc, shadowHost);
+      const shadowPop = makeFakeElement(topDoc, "div", { shadowRoot: shadow, popover: "auto", matches: [":popover-open"] });
+      expect(findOpenAutoPopover(skip as unknown as Element, outerButton as unknown as Element)).toBe(
+        shadowPop as unknown as HTMLElement,
+      );
+    },
+  );
+});
+
+test("findOpenAutoPopover follows popoverTargetElement when a submenu precedes its parent in DOM order", async () => {
+  const topDoc = makeFakeDoc();
+  const skip = makeFakeElement(topDoc, "ui-annotator", { popover: "auto", matches: [":popover-open"] });
+  const earlierSub = makeFakeElement(topDoc, "div", { popover: "auto", matches: [":popover-open"] });
+  const laterParent = makeFakeElement(topDoc, "div", { popover: "auto", matches: [":popover-open"] });
+  const trigger = makeFakeElement(topDoc, "button", { parent: laterParent, popoverTargetElement: earlierSub });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: FakeNode) => element.shadow ?? null,
+        },
+      },
+    },
+    async () => {
+      expect(findOpenAutoPopover(skip as unknown as Element, trigger as unknown as Element)).toBe(
+        earlierSub as unknown as HTMLElement,
+      );
+    },
+  );
+});
+
+test("frameViewportOffset sums border, padding, and bounding rect across nested same-origin frames", async () => {
+  const outerFrame = {
+    ownerDocument: null as unknown as Document,
+    clientLeft: 2,
+    clientTop: 3,
+    getBoundingClientRect: () => ({ left: 10, top: 20 }),
+  };
+  const innerFrame = {
+    ownerDocument: null as unknown as Document,
+    clientLeft: 1,
+    clientTop: 4,
+    getBoundingClientRect: () => ({ left: 30, top: 40 }),
+  };
+  const topDoc = { defaultView: { frameElement: null } } as unknown as Document;
+  const middleDoc = { defaultView: { frameElement: outerFrame } } as unknown as Document;
+  const leafDoc = { defaultView: { frameElement: innerFrame } } as unknown as Document;
+  outerFrame.ownerDocument = topDoc;
+  innerFrame.ownerDocument = middleDoc;
+
+  await withGlobals(
+    {
+      getComputedStyle: (el: unknown) =>
+        el === outerFrame ? { paddingLeft: "5px", paddingTop: "6px" } : { paddingLeft: "7px", paddingTop: "8px" },
+    },
+    async () => {
+      expect(frameViewportOffset(topDoc)).toEqual({ x: 0, y: 0 });
+      expect(frameViewportOffset(leafDoc)).toEqual({ x: 10 + 2 + 5 + 30 + 1 + 7, y: 20 + 3 + 6 + 40 + 4 + 8 });
     },
   );
 });

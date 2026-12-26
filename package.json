@@ -18,6 +18,7 @@
     "check": "tsc",
     "lint": "oxlint",
     "test": "bun test src",
+    "test:overlays": "bun run build && bun test tests/overlays.browser.test.ts",
     "e2e": "e2e"
   },
   "devDependencies": {

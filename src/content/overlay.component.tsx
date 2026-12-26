@@ -25,8 +25,17 @@ const inspect = {
 };
 const px = (edges: Edges) => edges.map((width) => `${width}px`).join(" ");
 
-/** Shared with the content script's modal dialog wrapper and live region. */
+/** Shared with the content script's cross-origin frame shields, modal dialog wrapper, and live region. */
 export const overlayStyles = stylex.create({
+  frameShield: (rect: Rect) => ({
+    position: "fixed",
+    left: rect.x,
+    top: rect.y,
+    width: rect.width,
+    height: rect.height,
+    cursor: "crosshair",
+    pointerEvents: "auto",
+  }),
   dialog: {
     position: "fixed",
     inset: 0,
