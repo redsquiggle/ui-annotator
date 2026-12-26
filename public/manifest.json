@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "UI Annotator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Grab page elements with a note, then copy a prompt with element details and DOM locators for a coding agent.",
   "homepage_url": "https://github.com/redsquiggle/ui-annotator",
   "minimum_chrome_version": "129",
