@@ -7,6 +7,8 @@ import {
   findOpenModalDialog,
   findOverlayMountBoundary,
   frameViewportOffset,
+  inaccessibleFrameShields,
+  isDocumentMountable,
   isInsideOpenAutoPopover,
   probeAttribute,
   saveGrab,
@@ -404,12 +406,26 @@ test("findOverlayMountBoundary skips interactive tags and walks out of iframes; 
   const frameBtn = { ...makeFakeElement(topDoc, "button"), ownerDocument: frameDoc };
   const topBtn = makeFakeElement(topDoc, "button", { parent: body });
 
+  const shadowHost = makeFakeElement(topDoc, "my-widget", { parent: portal });
+  const shadow = attachFakeShadow(topDoc, shadowHost);
+  const shadowWrap = makeFakeElement(topDoc, "div", { shadowRoot: shadow });
+  const shadowBtn = makeFakeElement(topDoc, "button", { parent: shadowWrap, shadowRoot: shadow });
+  const rootShadowHost = makeFakeElement(topDoc, "root-widget", { parent: body });
+  const rootShadow = attachFakeShadow(topDoc, rootShadowHost);
+  const rootShadowWrap = makeFakeElement(topDoc, "div", { shadowRoot: rootShadow });
+  const rootShadowBtn = makeFakeElement(topDoc, "button", { parent: rootShadowWrap, shadowRoot: rootShadow });
+
   Object.assign(topDoc, { body, documentElement: makeFakeElement(topDoc, "html") });
 
   await withGlobals(
     {
       document: topDoc,
       NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: FakeNode) => element.shadow ?? null,
+        },
+      },
     },
     async () => {
       // Skips interactive controls (button and span inside button) and lands on portal div.
@@ -422,9 +438,62 @@ test("findOverlayMountBoundary skips interactive tags and walks out of iframes; 
       expect(findOverlayMountBoundary(frameBtn as unknown as Element, skip as unknown as Element)).toBe(
         portal as unknown as HTMLElement,
       );
+      // Skips nodes inside shadow roots and skips shadow hosts, landing on light-DOM portal or null.
+      expect(findOverlayMountBoundary(shadowBtn as unknown as Element, skip as unknown as Element)).toBe(
+        portal as unknown as HTMLElement,
+      );
+      expect(findOverlayMountBoundary(rootShadowBtn as unknown as Element, skip as unknown as Element)).toBeNull();
+      expect(isDocumentMountable(portal as unknown as Element)).toBe(true);
+      expect(isDocumentMountable(shadowHost as unknown as Element)).toBe(false);
+      expect(isDocumentMountable(shadowWrap as unknown as Element)).toBe(false);
       expect(findOverlayMountBoundary(topBtn as unknown as Element, skip as unknown as Element)).toBeNull();
       expect(isInsideOpenAutoPopover(btn as unknown as Element, skip as unknown as Element)).toBe(true);
       expect(isInsideOpenAutoPopover(topBtn as unknown as Element, skip as unknown as Element)).toBe(false);
+    },
+  );
+});
+
+test("inaccessibleFrameShields pairs each inaccessible frame with its enclosing top-document dialog:modal", async () => {
+  const topDoc = makeFakeDoc();
+  const skip = makeFakeElement(topDoc, "ui-annotator");
+  const soloFrame = Object.assign(makeFakeElement(topDoc, "iframe"), {
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 1, top: 2, width: 30, height: 40 }),
+  });
+  const dlgA = makeFakeElement(topDoc, "dialog", { matches: ["dialog:modal", ":modal"] });
+  const frameA = Object.assign(makeFakeElement(topDoc, "iframe", { parent: dlgA }), {
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 50, height: 60 }),
+  });
+  const dlgB = makeFakeElement(topDoc, "dialog", { matches: ["dialog:modal", ":modal"] });
+  const hostInB = makeFakeElement(topDoc, "my-panel", { parent: dlgB });
+  const shadowInB = attachFakeShadow(topDoc, hostInB);
+  const frameB = Object.assign(makeFakeElement(topDoc, "iframe", { shadowRoot: shadowInB }), {
+    contentDocument: null,
+    getBoundingClientRect: () => ({ left: 100, top: 120, width: 70, height: 80 }),
+  });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: FakeNode) => element.shadow ?? null,
+        },
+      },
+    },
+    async () => {
+      const shields = inaccessibleFrameShields(topDoc as unknown as Document, skip as unknown as Element);
+      expect(shields).toEqual([
+        { rect: { x: 1, y: 2, width: 30, height: 40 }, modalDialog: null },
+        { rect: { x: 10, y: 20, width: 50, height: 60 }, modalDialog: dlgA as unknown as Element },
+        { rect: { x: 100, y: 120, width: 70, height: 80 }, modalDialog: dlgB as unknown as Element },
+      ]);
+      // Ensure references are kept used cleanly.
+      expect(soloFrame.localName).toBe("iframe");
+      expect(frameA.localName).toBe("iframe");
+      expect(frameB.localName).toBe("iframe");
     },
   );
 });

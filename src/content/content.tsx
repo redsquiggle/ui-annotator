@@ -14,9 +14,11 @@ import {
   findOpenAutoPopovers,
   findOpenModalDialog,
   findOverlayMountBoundary,
+  type FrameShield,
   frameViewportOffset,
   geometry,
-  inaccessibleFrameRects,
+  inaccessibleFrameShields,
+  isDocumentMountable,
   isInsideOpenAutoPopover,
   saveGrab,
   scrollFrom,
@@ -90,11 +92,8 @@ host.popover = "manual";
 host.style.cssText = HOST_STYLE;
 const shadow = host.attachShadow({ mode: "closed" });
 
-// Non-inert frame shields mounted inside an open native modal <dialog> during picking.
-const shieldHost = document.createElement("ui-annotator-shields");
-shieldHost.popover = "manual";
-shieldHost.style.cssText = HOST_STYLE;
-const shieldShadow = shieldHost.attachShadow({ mode: "closed" });
+type ModalShieldEntry = { readonly host: HTMLElement; readonly shadow: ShadowRoot };
+const modalShieldHosts = new Map<Element, ModalShieldEntry>();
 
 type FrameEntry = { readonly doc: Document; readonly handler: (event: Event) => void };
 type CapturedNotePointer = { readonly pointerId: number; readonly button: HTMLButtonElement | null };
@@ -117,37 +116,73 @@ const stopEvent = (event: Event, preventDefault = true) => {
   event.stopImmediatePropagation();
 };
 
-const clearModalShields = () => {
-  if (shieldHost.matches(":popover-open")) shieldHost.hidePopover();
-  shieldHost.style.display = "none";
-  shieldShadow.replaceChildren();
-  shieldHost.remove();
+const removeModalShieldEntry = (dialog: Element, entry: ModalShieldEntry) => {
+  if (entry.host.matches(":popover-open")) entry.host.hidePopover();
+  entry.host.style.display = "none";
+  entry.shadow.replaceChildren();
+  entry.host.remove();
+  modalShieldHosts.delete(dialog);
 };
 
-const syncModalShields = (rects: ReadonlyArray<Rect>, modalDialog: Element | null) => {
-  if (!modalDialog || rects.length === 0) {
+const clearModalShields = () => {
+  for (const [dialog, entry] of Array.from(modalShieldHosts.entries())) {
+    removeModalShieldEntry(dialog, entry);
+  }
+};
+
+const getOrCreateModalShieldEntry = (dialog: Element): ModalShieldEntry => {
+  const existing = modalShieldHosts.get(dialog);
+  if (existing) return existing;
+  const entryHost = document.createElement("ui-annotator-shields");
+  entryHost.popover = "manual";
+  entryHost.style.cssText = HOST_STYLE;
+  const entryShadow = entryHost.attachShadow({ mode: "closed" });
+  const entry = { host: entryHost, shadow: entryShadow };
+  modalShieldHosts.set(dialog, entry);
+  return entry;
+};
+
+const syncModalShields = (shields: ReadonlyArray<FrameShield>, hasOpenModal: boolean) => {
+  if (!hasOpenModal) {
     clearModalShields();
     return;
   }
-  shieldShadow.replaceChildren(
-    ...rects.map((rect) => {
-      const shield = document.createElement("div");
-      shield.setAttribute("data-frame-shield", "");
-      shield.style.cssText = `position:fixed;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;cursor:crosshair;pointer-events:auto;`;
-      return shield;
-    }),
-  );
-  if (shieldHost.parentElement !== modalDialog) {
-    if (shieldHost.matches(":popover-open")) shieldHost.hidePopover();
-    modalDialog.append(shieldHost);
+  const byDialog = new Map<Element, Array<Rect>>();
+  for (const { rect, modalDialog } of shields) {
+    if (!modalDialog) continue;
+    let group = byDialog.get(modalDialog);
+    if (!group) {
+      group = [];
+      byDialog.set(modalDialog, group);
+    }
+    group.push(rect);
   }
-  shieldHost.style.display = "block";
-  if (!shieldHost.matches(":popover-open")) shieldHost.showPopover();
+  for (const [dialog, entry] of Array.from(modalShieldHosts.entries())) {
+    if (!byDialog.has(dialog)) removeModalShieldEntry(dialog, entry);
+  }
+  for (const [dialog, rects] of byDialog) {
+    const entry = getOrCreateModalShieldEntry(dialog);
+    entry.shadow.replaceChildren(
+      ...rects.map((rect) => {
+        const shield = document.createElement("div");
+        shield.setAttribute("data-frame-shield", "");
+        shield.style.cssText = `position:fixed;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;cursor:crosshair;pointer-events:auto;`;
+        return shield;
+      }),
+    );
+    if (entry.host.parentElement !== dialog) {
+      if (entry.host.matches(":popover-open")) entry.host.hidePopover();
+      dialog.append(entry.host);
+    }
+    entry.host.style.display = "block";
+    if (!entry.host.matches(":popover-open")) entry.host.showPopover();
+  }
 };
 
 const promoteHost = (mountParent: HTMLElement = document.documentElement) => {
+  const safeParent = isDocumentMountable(mountParent) ? mountParent : document.documentElement;
   if (host.matches(":popover-open")) host.hidePopover();
-  if (host.parentElement !== mountParent) mountParent.append(host);
+  if (host.parentElement !== safeParent) safeParent.append(host);
   // Keep host as popover="manual" so opening it never light-dismisses auto popovers whose
   // programmatic showPopover({ source }) stack order cannot be proven from the DOM.
   host.popover = "manual";
@@ -240,13 +275,19 @@ const target = (element: Element): Target => {
 const hitTest = (x: number, y: number) => {
   const shields = [
     ...Array.from(shadow.querySelectorAll<HTMLElement>("[data-frame-shield]")),
-    ...Array.from(shieldShadow.querySelectorAll<HTMLElement>("[data-frame-shield]")),
+    ...Array.from(modalShieldHosts.values()).flatMap((entry) =>
+      Array.from(entry.shadow.querySelectorAll<HTMLElement>("[data-frame-shield]")),
+    ),
   ];
   const previous = shields.map((shield) => shield.style.pointerEvents);
   for (const shield of shields) shield.style.pointerEvents = "none";
   try {
     const element = deepestAt(x, y);
-    return element && element !== host && element !== shieldHost ? element : undefined;
+    if (!element || element === host) return undefined;
+    for (const entry of modalShieldHosts.values()) {
+      if (element === entry.host) return undefined;
+    }
+    return element;
   } finally {
     shields.forEach((shield, i) => {
       shield.style.pointerEvents = previous[i] ?? "";
@@ -263,13 +304,13 @@ const refresh = () => {
     clearModalShields();
     return set({ selected: target(selected.element) });
   }
-  const openModal = findOpenModalDialog(host);
-  const shields = inaccessibleFrameRects(document, host);
-  syncModalShields(shields, openModal);
+  const hasOpenModal = findOpenModalDialog(host) !== null;
+  const shields = inaccessibleFrameShields(document, host);
+  syncModalShields(shields, hasOpenModal);
   const under = pointer && hitTest(pointer.x, pointer.y);
   set({
     hovered: under ? target(under) : hovered && target(hovered.element),
-    frameShields: openModal ? [] : shields,
+    frameShields: hasOpenModal ? [] : shields.map((shield) => shield.rect),
   });
 };
 
@@ -288,7 +329,11 @@ const select = (element: Element | undefined) => {
     const boundary = findOverlayMountBoundary(element, host);
     if (openAutos.length === 1) {
       const sole = openAutos[0]!;
-      mountParent = boundary && sole.contains(boundary) ? boundary : sole;
+      if (isDocumentMountable(sole)) {
+        mountParent = boundary && sole.contains(boundary) ? boundary : sole;
+      } else if (boundary) {
+        mountParent = boundary;
+      }
     } else if (openAutos.length === 0 && boundary) {
       mountParent = boundary;
     }
@@ -399,14 +444,18 @@ const detachListeners = () => {
 
 const start = () => {
   returnFocus = document.activeElement;
-  const openModal = findOpenModalDialog(host);
-  activeAutoPopover = openModal ? null : findOpenAutoPopover(host);
-  const shields = inaccessibleFrameRects(document, host);
-  syncModalShields(shields, openModal);
+  const hasOpenModal = findOpenModalDialog(host) !== null;
+  activeAutoPopover = hasOpenModal ? null : findOpenAutoPopover(host);
+  const shields = inaccessibleFrameShields(document, host);
+  syncModalShields(shields, hasOpenModal);
   promoteHost();
   setPickerCursor(true);
   attachListeners();
-  registry.set(pickerAtom, { ...off, active: true, frameShields: openModal ? [] : shields });
+  registry.set(pickerAtom, {
+    ...off,
+    active: true,
+    frameShields: hasOpenModal ? [] : shields.map((shield) => shield.rect),
+  });
 };
 
 const stop = () => {

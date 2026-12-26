@@ -210,11 +210,23 @@ export const allFrameElements = (
   return entries.map((entry) => entry.element);
 };
 
-/** Viewport rects (in top CSS px) of cross-origin/sandboxed frames that cannot host capture listeners. */
-export const inaccessibleFrameRects = (root: Document | ShadowRoot = document, skip?: Element): Array<Rect> => {
-  const rects: Array<Rect> = [];
+export type FrameShield = { readonly rect: Rect; readonly modalDialog: Element | null };
+
+const enclosingModalDialog = (element: Element, skip?: Element): Element | null => {
+  for (let node: Element | null = element; node; ) {
+    if (node.ownerDocument === document && node !== skip && node.localName === "dialog" && node.matches(":modal")) {
+      return node;
+    }
+    node = node.parentElement ?? hostOf(node);
+  }
+  return null;
+};
+
+/** Viewport rects (in top CSS px) of cross-origin/sandboxed frames paired with their enclosing top-document `dialog:modal`, if any. */
+export const inaccessibleFrameShields = (root: Document | ShadowRoot = document, skip?: Element): Array<FrameShield> => {
+  const shields: Array<FrameShield> = [];
   const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
-  if (!doc?.createTreeWalker) return rects;
+  if (!doc?.createTreeWalker) return shields;
   const offset = frameViewportOffset(doc);
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -228,19 +240,22 @@ export const inaccessibleFrameRects = (root: Document | ShadowRoot = document, s
         inner = null;
       }
       if (inner && inner !== doc) {
-        rects.push(...inaccessibleFrameRects(inner, skip));
+        shields.push(...inaccessibleFrameShields(inner, skip));
       } else {
         const box = element.getBoundingClientRect();
         if (box.width > 0 && box.height > 0) {
-          rects.push({ x: box.left + offset.x, y: box.top + offset.y, width: box.width, height: box.height });
+          shields.push({
+            rect: { x: box.left + offset.x, y: box.top + offset.y, width: box.width, height: box.height },
+            modalDialog: enclosingModalDialog(element, skip),
+          });
         }
       }
       continue;
     }
     const shadow = shadowOf(element);
-    if (shadow) rects.push(...inaccessibleFrameRects(shadow, skip));
+    if (shadow) shields.push(...inaccessibleFrameShields(shadow, skip));
   }
-  return rects;
+  return shields;
 };
 
 /** Open native modal `<dialog>` in the top document (or its shadow roots), skipping `skip`. */
@@ -302,6 +317,13 @@ const UNSAFE_MOUNT_TAGS = new Set([
 const INTERACTIVE_MOUNT_TAGS = new Set(["button", "a", "label", "summary"]);
 
 /**
+ * Whether an element is safe to mount `<ui-annotator>` under without shadow-root event
+ * retargeting or Chromium's 0x0 unslotted light-DOM popover layout on shadow hosts.
+ */
+export const isDocumentMountable = (element: Element): boolean =>
+  element.getRootNode() === document && shadowOf(element) === null;
+
+/**
  * Nearest safe non-body/non-html container ancestor in the top document for `element`.
  * Mounting a top-layer `popover="manual"` host here keeps pre-existing `window` capture
  * outside-pointerdown listeners from treating clicks inside the note panel as outside.
@@ -326,6 +348,7 @@ export const findOverlayMountBoundary = (element: Element, skip: Element): HTMLE
       current !== skip &&
       current !== document.body &&
       current !== document.documentElement &&
+      isDocumentMountable(current) &&
       current.namespaceURI === XHTML &&
       !UNSAFE_MOUNT_TAGS.has(current.localName)
     ) {

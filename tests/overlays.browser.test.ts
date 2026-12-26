@@ -787,4 +787,166 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
       },
     );
   });
+
+  test("shadow roots (open, closed) and sole shadow popover=auto support real typing and mouse Save", async () => {
+    await withPage(
+      "/shadow-root-note-entry",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;display:flex;gap:24px;">
+          <my-open id="open-host"></my-open>
+          <my-closed id="closed-host"></my-closed>
+          <my-pop id="pop-host"></my-pop>
+          <script>
+            window.shadowClicks = { open: 0, closed: 0, pop: 0 };
+            const openRoot = document.getElementById("open-host").attachShadow({ mode: "open" });
+            openRoot.innerHTML = '<div id="open-wrap"><button id="open-btn" style="padding:10px 16px;">Open Shadow Btn</button></div>';
+            openRoot.getElementById("open-btn").addEventListener("click", () => window.shadowClicks.open++);
+
+            const closedRoot = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+            closedRoot.innerHTML = '<div id="closed-wrap"><button id="closed-btn" style="padding:10px 16px;">Closed Shadow Btn</button></div>';
+            closedRoot.getElementById("closed-btn").addEventListener("click", () => window.shadowClicks.closed++);
+
+            const popRoot = document.getElementById("pop-host").attachShadow({ mode: "open" });
+            popRoot.innerHTML =
+              '<div id="shadow-pop" popover="auto" style="position:fixed;left:40px;top:140px;padding:16px;"><button id="pop-btn" style="padding:10px 16px;">Shadow Pop Btn</button></div>';
+            popRoot.getElementById("pop-btn").addEventListener("click", () => window.shadowClicks.pop++);
+            window.__shadowPop = popRoot.getElementById("shadow-pop");
+            window.__openBtn = openRoot.getElementById("open-btn");
+            window.__closedBtn = closedRoot.getElementById("closed-btn");
+            window.__popBtn = popRoot.getElementById("pop-btn");
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        const clickShadowEl = async (key: "__openBtn" | "__closedBtn" | "__popBtn") => {
+          const box = await page.evaluate((k) => {
+            const el = (window as unknown as Record<string, Element>)[k]!;
+            const r = el.getBoundingClientRect();
+            return { x: r.x, y: r.y, width: r.width, height: r.height };
+          }, key);
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.waitForTimeout(30);
+          await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+          await page.waitForTimeout(60);
+        };
+
+        const typeAndClickSave = async (note: string) => {
+          const taBox = await getShadowBox(page, "textarea");
+          const taFocused = await page.evaluate(() => {
+            const host = document.querySelector("ui-annotator")!;
+            const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+            return shadow.activeElement?.localName === "textarea";
+          });
+          if (!taFocused) {
+            await page.mouse.click(taBox.x + taBox.width / 2, taBox.y + taBox.height / 2);
+            await page.waitForTimeout(30);
+          }
+          await page.keyboard.type(note);
+          const entered = (await getOverlayState(page))?.textareaValue;
+          const saveBox = await getShadowBox(page, "button[type='submit']");
+          await page.mouse.click(saveBox.x + saveBox.width / 2, saveBox.y + saveBox.height / 2);
+          await page.waitForTimeout(80);
+          return entered;
+        };
+
+        // 1. Open shadow root
+        await injectPicker(page);
+        await clickShadowEl("__openBtn");
+        expect(await page.evaluate(() => document.querySelector("ui-annotator")?.getRootNode() === document)).toBe(true);
+        expect(await typeAndClickSave("Open shadow note")).toBe("Open shadow note");
+        let grabs = await waitForSavedCount(page, 1);
+        expect(grabs[0]?.note).toBe("Open shadow note");
+        expect(grabs[0]?.element.id).toBe("open-btn");
+
+        // 2. Closed shadow root
+        await injectPicker(page);
+        await clickShadowEl("__closedBtn");
+        expect(await page.evaluate(() => document.querySelector("ui-annotator")?.getRootNode() === document)).toBe(true);
+        expect(await typeAndClickSave("Closed shadow note")).toBe("Closed shadow note");
+        grabs = await waitForSavedCount(page, 2);
+        expect(grabs[1]?.note).toBe("Closed shadow note");
+        expect(grabs[1]?.element.id).toBe("closed-btn");
+
+        // 3. Sole open popover="auto" inside a shadow root
+        await page.evaluate(() => (window as unknown as { __shadowPop: HTMLElement }).__shadowPop.showPopover());
+        await page.waitForTimeout(40);
+        await injectPicker(page);
+        await clickShadowEl("__popBtn");
+        expect(await page.evaluate(() => document.querySelector("ui-annotator")?.getRootNode() === document)).toBe(true);
+        expect(await page.evaluate(() => (window as unknown as { __shadowPop: HTMLElement }).__shadowPop.matches(":popover-open"))).toBe(
+          true,
+        );
+        expect(await typeAndClickSave("Shadow popover note")).toBe("Shadow popover note");
+        grabs = await waitForSavedCount(page, 3);
+        expect(grabs[2]?.note).toBe("Shadow popover note");
+        expect(grabs[2]?.element.id).toBe("pop-btn");
+        expect(await page.evaluate(() => (window as unknown as { __shadowPop: HTMLElement }).__shadowPop.matches(":popover-open"))).toBe(
+          true,
+        );
+        expect(await page.evaluate(() => (window as unknown as { shadowClicks: { open: number; closed: number; pop: number } }).shadowClicks)).toEqual({
+          open: 0,
+          closed: 0,
+          pop: 0,
+        });
+      },
+    );
+  });
+
+  test("stacked sibling native modal <dialog> elements shield sandboxed iframes in both A→B and B→A open orders", async () => {
+    await withPage(
+      "/stacked-modal-shields",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:20px;">
+          <dialog id="dlg-a" style="width:260px;height:140px;padding:16px;inset:40px auto auto 40px;">
+            <iframe id="sb-a" sandbox="allow-scripts" srcdoc="<button id='btn-a' style='width:140px;height:60px;'>A</button><script>document.getElementById('btn-a').addEventListener('click',()=>parent.postMessage('hit-a','*'))</script>" style="width:180px;height:90px;border:2px solid #555;"></iframe>
+          </dialog>
+          <dialog id="dlg-b" style="width:260px;height:140px;padding:16px;inset:120px auto auto 180px;">
+            <iframe id="sb-b" sandbox="allow-scripts" srcdoc="<button id='btn-b' style='width:140px;height:60px;'>B</button><script>document.getElementById('btn-b').addEventListener('click',()=>parent.postMessage('hit-b','*'))</script>" style="width:180px;height:90px;border:2px solid #555;"></iframe>
+          </dialog>
+          <script>
+            window.hits = { a: 0, b: 0 };
+            window.addEventListener("message", (e) => {
+              if (e.data === "hit-a") window.hits.a++;
+              if (e.data === "hit-b") window.hits.b++;
+            });
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        // DOM-order stack: dlg-a then dlg-b (dlg-b is active on top)
+        await page.evaluate(() => {
+          (document.getElementById("dlg-a") as HTMLDialogElement).showModal();
+          (document.getElementById("dlg-b") as HTMLDialogElement).showModal();
+        });
+        await page.waitForTimeout(80);
+        await injectPicker(page);
+        await clickCenterOf(page, "#sb-b");
+        expect(await page.evaluate(() => (window as unknown as { hits: { a: number; b: number } }).hits)).toEqual({ a: 0, b: 0 });
+        expect((await getOverlayState(page))?.hasModalDialog).toBe(true);
+        expect((await getOverlayState(page))?.formText).toContain("iframe#sb-b");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+        expect(await page.evaluate(() => document.querySelectorAll("ui-annotator-shields").length)).toBe(0);
+
+        // Reverse-order stack: dlg-b then dlg-a (dlg-a is active on top)
+        await page.evaluate(() => {
+          (document.getElementById("dlg-b") as HTMLDialogElement).close();
+          (document.getElementById("dlg-a") as HTMLDialogElement).close();
+          (document.getElementById("dlg-b") as HTMLDialogElement).showModal();
+          (document.getElementById("dlg-a") as HTMLDialogElement).showModal();
+        });
+        await page.waitForTimeout(80);
+        await injectPicker(page);
+        await clickCenterOf(page, "#sb-a");
+        expect(await page.evaluate(() => (window as unknown as { hits: { a: number; b: number } }).hits)).toEqual({ a: 0, b: 0 });
+        expect((await getOverlayState(page))?.hasModalDialog).toBe(true);
+        expect((await getOverlayState(page))?.formText).toContain("iframe#sb-a");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+        expect(await page.evaluate(() => document.querySelectorAll("ui-annotator-shields").length)).toBe(0);
+      },
+    );
+  });
 });
