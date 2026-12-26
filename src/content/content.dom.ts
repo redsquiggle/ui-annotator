@@ -162,31 +162,52 @@ const collectPopoverTargets = (
   }
 };
 
-/** Same-origin accessible frame documents reachable from `root` (including shadow roots). */
-export const accessibleFrameDocuments = (root: Document | ShadowRoot = document, skip?: Element): Array<Document> => {
-  const frames: Array<Document> = [];
+const findAllFrames = (
+  root: Document | ShadowRoot,
+  skip: Element | undefined,
+  includeInaccessible: boolean,
+  out: Array<{ element: HTMLIFrameElement | HTMLFrameElement; doc: Document | null }>,
+) => {
   const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
-  if (!doc?.createTreeWalker) return frames;
+  if (!doc?.createTreeWalker) return;
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const element = node as Element;
     if (element === skip) continue;
     if (isFrame(element)) {
+      let inner: Document | null = null;
       try {
-        const inner = frameDocument(element);
-        if (inner && inner !== doc) {
-          frames.push(inner);
-          frames.push(...accessibleFrameDocuments(inner, skip));
-        }
+        inner = frameDocument(element);
       } catch {
-        // Cross-origin frame: inaccessible.
+        inner = null;
       }
+      const accessible = inner !== null && inner !== doc;
+      if (accessible || includeInaccessible) {
+        out.push({ element: element as HTMLIFrameElement | HTMLFrameElement, doc: accessible ? inner : null });
+      }
+      if (accessible && inner) findAllFrames(inner, skip, includeInaccessible, out);
       continue;
     }
     const shadow = shadowOf(element);
-    if (shadow) frames.push(...accessibleFrameDocuments(shadow, skip));
+    if (shadow) findAllFrames(shadow, skip, includeInaccessible, out);
   }
-  return frames;
+};
+
+/** Same-origin accessible frame documents reachable from `root` (including shadow roots). */
+export const accessibleFrameDocuments = (root: Document | ShadowRoot = document, skip?: Element): Array<Document> => {
+  const entries: Array<{ element: HTMLIFrameElement | HTMLFrameElement; doc: Document | null }> = [];
+  findAllFrames(root, skip, false, entries);
+  return entries.flatMap((entry) => (entry.doc ? [entry.doc] : []));
+};
+
+/** All frame elements reachable from `root`, including inaccessible frames and nested accessible frames. */
+export const allFrameElements = (
+  root: Document | ShadowRoot = document,
+  skip?: Element,
+): Array<HTMLIFrameElement | HTMLFrameElement> => {
+  const entries: Array<{ element: HTMLIFrameElement | HTMLFrameElement; doc: Document | null }> = [];
+  findAllFrames(root, skip, true, entries);
+  return entries.map((entry) => entry.element);
 };
 
 /** Viewport rects (in top CSS px) of cross-origin/sandboxed frames that cannot host capture listeners. */
@@ -231,10 +252,93 @@ export const findOpenModalDialog = (skip: Element, preferred?: Element): Element
   return lastMatchInTree(document, "dialog:modal", (el): el is Element => isOpenModalDialog(el, skip), skip);
 };
 
-/** Topmost open native `popover="auto"` in the top document (or its shadow roots), skipping `skip`. */
-export const findOpenAutoPopover = (skip: Element, _preferred?: Element): HTMLElement | null => {
+/** All open native `popover="auto"` elements in the top document (or its shadow roots), skipping `skip`. */
+export const findOpenAutoPopovers = (skip: Element): Array<HTMLElement> => {
   const open: Array<HTMLElement> = [];
   collectMatchesInTree(document, ":popover-open", (el): el is HTMLElement => isOpenAutoPopover(el, skip), skip, open);
+  return open;
+};
+
+/** Whether `element` is inside (or is) an open native `popover="auto"` in the top document, skipping `skip`. */
+export const isInsideOpenAutoPopover = (element: Element, skip: Element): boolean =>
+  topDocumentAncestor(element, (el): el is HTMLElement => isOpenAutoPopover(el, skip)) !== null;
+
+const UNSAFE_MOUNT_TAGS = new Set([
+  "input",
+  "textarea",
+  "select",
+  "option",
+  "optgroup",
+  "button",
+  "a",
+  "label",
+  "summary",
+  "img",
+  "picture",
+  "video",
+  "audio",
+  "canvas",
+  "iframe",
+  "frame",
+  "object",
+  "embed",
+  "br",
+  "hr",
+  "wbr",
+  "area",
+  "map",
+  "source",
+  "track",
+  "param",
+  "script",
+  "style",
+  "template",
+  "output",
+  "progress",
+  "meter",
+  "datalist",
+]);
+
+const INTERACTIVE_MOUNT_TAGS = new Set(["button", "a", "label", "summary"]);
+
+/**
+ * Nearest safe non-body/non-html container ancestor in the top document for `element`.
+ * Mounting a top-layer `popover="manual"` host here keeps pre-existing `window` capture
+ * outside-pointerdown listeners from treating clicks inside the note panel as outside.
+ */
+export const findOverlayMountBoundary = (element: Element, skip: Element): HTMLElement | null => {
+  const stepUp = (node: Element): Element | null => {
+    if (node.parentElement) return node.parentElement;
+    const root = node.getRootNode();
+    return isShadowRoot(root) ? root.host : null;
+  };
+  let current: Element | null = element;
+  while (current && current.ownerDocument !== document) {
+    current = frameOf(current.ownerDocument);
+  }
+  // If the picked element is inside an interactive control (e.g. a <span> inside a <button>),
+  // mount outside that control so its native semantics stay intact.
+  for (let probe: Element | null = current; probe; probe = stepUp(probe)) {
+    if (INTERACTIVE_MOUNT_TAGS.has(probe.localName)) current = stepUp(probe);
+  }
+  while (current) {
+    if (
+      current !== skip &&
+      current !== document.body &&
+      current !== document.documentElement &&
+      current.namespaceURI === XHTML &&
+      !UNSAFE_MOUNT_TAGS.has(current.localName)
+    ) {
+      return current as HTMLElement;
+    }
+    current = stepUp(current);
+  }
+  return null;
+};
+
+/** Topmost open native `popover="auto"` in the top document (or its shadow roots), skipping `skip`. */
+export const findOpenAutoPopover = (skip: Element, _preferred?: Element): HTMLElement | null => {
+  const open = findOpenAutoPopovers(skip);
   if (open.length === 0) return null;
   if (open.length === 1) return open[0] ?? null;
 

@@ -6,14 +6,18 @@ import { createRoot } from "react-dom/client";
 import type { Rect } from "../grab/grab.models.ts";
 import {
   accessibleFrameDocuments,
+  allFrameElements,
   type BoxModel,
   boxModel,
   deepestAt,
   findOpenAutoPopover,
+  findOpenAutoPopovers,
   findOpenModalDialog,
+  findOverlayMountBoundary,
   frameViewportOffset,
   geometry,
   inaccessibleFrameRects,
+  isInsideOpenAutoPopover,
   saveGrab,
   scrollFrom,
   step,
@@ -55,6 +59,7 @@ const CAPTURE_EVENTS = [
   "pointermove",
   "pointerdown",
   "pointerup",
+  "pointercancel",
   "mousedown",
   "mouseup",
   "click",
@@ -69,7 +74,6 @@ const CAPTURE_EVENTS = [
   "input",
 ] as const;
 
-const supportsPopoverSource = typeof ToggleEvent !== "undefined" && "source" in ToggleEvent.prototype;
 const activationAnnouncement = "Element picker active. Click an element, or use arrow keys and Enter. Esc exits.";
 
 const off: Picker = { active: false, saving: false, useModalDialog: false, frameShields: [] };
@@ -78,18 +82,31 @@ const pickerAtom = Atom.make<Picker>(off).pipe(Atom.keepAlive);
 const toastAtom = Atom.make<string | undefined>(undefined).pipe(Atom.keepAlive);
 const registry = AtomRegistry.make();
 
+const HOST_STYLE =
+  "all: initial; position: fixed; inset: 0 auto auto 0; margin: 0; border: 0; padding: 0; width: 0; height: 0; background: transparent; overflow: visible; pointer-events: none; display: none;";
+
 const host = document.createElement("ui-annotator");
 host.popover = "manual";
-host.style.cssText =
-  "all: initial; position: fixed; inset: 0 auto auto 0; margin: 0; border: 0; padding: 0; width: 0; height: 0; background: transparent; overflow: visible; pointer-events: none; display: none;";
+host.style.cssText = HOST_STYLE;
 const shadow = host.attachShadow({ mode: "closed" });
+
+// Non-inert frame shields mounted inside an open native modal <dialog> during picking.
+const shieldHost = document.createElement("ui-annotator-shields");
+shieldHost.popover = "manual";
+shieldHost.style.cssText = HOST_STYLE;
+const shieldShadow = shieldHost.attachShadow({ mode: "closed" });
+
+type FrameEntry = { readonly doc: Document; readonly handler: (event: Event) => void };
+type CapturedNotePointer = { readonly pointerId: number; readonly button: HTMLButtonElement | null };
 
 let pointer: { x: number; y: number } | undefined;
 let returnFocus: Element | null = null;
 let activeAutoPopover: HTMLElement | null = null;
 let modalDialogEl: HTMLDialogElement | null = null;
+let capturedNotePointer: CapturedNotePointer | null = null;
 let listenersAttached = false;
-const frameListeners = new Map<Window, (event: Event) => void>();
+const frameListeners = new Map<Window, FrameEntry>();
+const frameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
 let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
 let savedCursor: { value: string; priority: string } | undefined;
 
@@ -100,27 +117,41 @@ const stopEvent = (event: Event, preventDefault = true) => {
   event.stopImmediatePropagation();
 };
 
-const promoteHost = (autoPopover?: HTMLElement | null) => {
-  if (autoPopover && !supportsPopoverSource) {
-    if (host.matches(":popover-open")) host.hidePopover();
-    if (host.parentElement !== autoPopover) autoPopover.append(host);
-    host.popover = "manual";
-    host.style.display = "block";
-    host.showPopover();
+const clearModalShields = () => {
+  if (shieldHost.matches(":popover-open")) shieldHost.hidePopover();
+  shieldHost.style.display = "none";
+  shieldShadow.replaceChildren();
+  shieldHost.remove();
+};
+
+const syncModalShields = (rects: ReadonlyArray<Rect>, modalDialog: Element | null) => {
+  if (!modalDialog || rects.length === 0) {
+    clearModalShields();
     return;
   }
-  if (host.parentElement !== document.documentElement) {
-    if (host.matches(":popover-open")) host.hidePopover();
-    document.documentElement.append(host);
+  shieldShadow.replaceChildren(
+    ...rects.map((rect) => {
+      const shield = document.createElement("div");
+      shield.setAttribute("data-frame-shield", "");
+      shield.style.cssText = `position:fixed;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;cursor:crosshair;pointer-events:auto;`;
+      return shield;
+    }),
+  );
+  if (shieldHost.parentElement !== modalDialog) {
+    if (shieldHost.matches(":popover-open")) shieldHost.hidePopover();
+    modalDialog.append(shieldHost);
   }
-  host.style.display = "block";
+  shieldHost.style.display = "block";
+  if (!shieldHost.matches(":popover-open")) shieldHost.showPopover();
+};
+
+const promoteHost = (mountParent: HTMLElement = document.documentElement) => {
   if (host.matches(":popover-open")) host.hidePopover();
-  if (autoPopover && supportsPopoverSource) {
-    host.popover = "auto";
-    (host.showPopover as (options?: { source?: HTMLElement }) => void)({ source: autoPopover });
-    return;
-  }
+  if (host.parentElement !== mountParent) mountParent.append(host);
+  // Keep host as popover="manual" so opening it never light-dismisses auto popovers whose
+  // programmatic showPopover({ source }) stack order cannot be proven from the DOM.
   host.popover = "manual";
+  host.style.display = "block";
   host.showPopover();
 };
 
@@ -174,18 +205,27 @@ const armEscapeKeyUpGuard = () => {
   escapeKeyUpTimer = setTimeout(clearEscapeKeyUpGuard, 1000);
 };
 
-const preserveAutoPopover = (event: PointerEvent) => {
-  const captureTarget =
-    host.popover === "auto" && host.matches(":popover-open")
-      ? host
-      : activeAutoPopover?.matches(":popover-open")
-        ? activeAutoPopover
-        : findOpenAutoPopover(host);
-  if (!captureTarget) return;
+const preserveAutoPopover = (event: PointerEvent): boolean => {
+  const openAutos = findOpenAutoPopovers(host);
+  if (openAutos.length === 0) return false;
+  const targetNode = event.target instanceof Element ? event.target : null;
+  const insideAuto = targetNode !== null && isInsideOpenAutoPopover(targetNode, host);
+  // A single open auto popover cannot dismiss any submenu above it, so leave native events intact.
+  if (openAutos.length === 1 && insideAuto) return false;
+  // Popover light-dismiss closes popovers above the common ancestor of pointerdown and pointerup.
+  // Capturing on the opposite side of the stack keeps all open auto popovers open regardless of
+  // unknown programmatic showPopover({ source }) order.
+  const autoPopover =
+    activeAutoPopover && openAutos.includes(activeAutoPopover)
+      ? activeAutoPopover
+      : openAutos[openAutos.length - 1]!;
+  const captureTarget = insideAuto ? document.documentElement : autoPopover;
   try {
     captureTarget.setPointerCapture(event.pointerId);
+    return true;
   } catch {
     // Ignore synthetic or non-capturable pointer events.
+    return false;
   }
 };
 
@@ -198,12 +238,15 @@ const target = (element: Element): Target => {
 };
 
 const hitTest = (x: number, y: number) => {
-  const shields = Array.from(shadow.querySelectorAll<HTMLElement>("[data-frame-shield]"));
+  const shields = [
+    ...Array.from(shadow.querySelectorAll<HTMLElement>("[data-frame-shield]")),
+    ...Array.from(shieldShadow.querySelectorAll<HTMLElement>("[data-frame-shield]")),
+  ];
   const previous = shields.map((shield) => shield.style.pointerEvents);
   for (const shield of shields) shield.style.pointerEvents = "none";
   try {
     const element = deepestAt(x, y);
-    return element && element !== host ? element : undefined;
+    return element && element !== host && element !== shieldHost ? element : undefined;
   } finally {
     shields.forEach((shield, i) => {
       shield.style.pointerEvents = previous[i] ?? "";
@@ -216,11 +259,17 @@ const refresh = () => {
   const { active, hovered, selected } = registry.get(pickerAtom);
   if (!active) return;
   // Picking is paused while the note panel is open, so only the selection follows.
-  if (selected) return set({ selected: target(selected.element) });
+  if (selected) {
+    clearModalShields();
+    return set({ selected: target(selected.element) });
+  }
+  const openModal = findOpenModalDialog(host);
+  const shields = inaccessibleFrameRects(document, host);
+  syncModalShields(shields, openModal);
   const under = pointer && hitTest(pointer.x, pointer.y);
   set({
     hovered: under ? target(under) : hovered && target(hovered.element),
-    frameShields: inaccessibleFrameRects(document, host),
+    frameShields: openModal ? [] : shields,
   });
 };
 
@@ -232,11 +281,22 @@ const select = (element: Element | undefined) => {
     return;
   }
   const useModalDialog = findOpenModalDialog(host, element) !== null;
+  const openAutos = useModalDialog ? [] : findOpenAutoPopovers(host);
   activeAutoPopover = useModalDialog ? null : findOpenAutoPopover(host, element);
+  let mountParent: HTMLElement = document.documentElement;
+  if (!useModalDialog) {
+    const boundary = findOverlayMountBoundary(element, host);
+    if (openAutos.length === 1) {
+      const sole = openAutos[0]!;
+      mountParent = boundary && sole.contains(boundary) ? boundary : sole;
+    } else if (openAutos.length === 0 && boundary) {
+      mountParent = boundary;
+    }
+  }
+  clearModalShields();
   setPickerCursor(false);
-  if (activeAutoPopover) promoteHost(activeAutoPopover);
-  else if (!useModalDialog) promoteHost();
-  set({ selected: candidate, hovered: undefined, error: undefined, useModalDialog });
+  promoteHost(mountParent);
+  set({ selected: candidate, hovered: undefined, error: undefined, useModalDialog, frameShields: [] });
   requestAnimationFrame(() => shadow.querySelector("textarea")?.focus());
 };
 
@@ -253,11 +313,11 @@ const removeCaptureListeners = (win: Window, handler: (event: Event) => void) =>
 };
 
 const detachFrameWindow = (win: Window) => {
-  const handler = frameListeners.get(win);
-  if (!handler) return;
+  const entry = frameListeners.get(win);
+  if (!entry) return;
   frameListeners.delete(win);
   try {
-    removeCaptureListeners(win, handler);
+    removeCaptureListeners(win, entry.handler);
   } catch {
     // Frame may already be detached or navigated cross-origin.
   }
@@ -274,18 +334,40 @@ const makeFrameCaptureHandler = (win: Window) => (event: Event) => {
   handleCaptureEvent(event, offset);
 };
 
+const onFrameLoad = () => {
+  if (!listenersAttached) return;
+  syncFrameListeners();
+  refresh();
+};
+
 const syncFrameListeners = () => {
   if (!listenersAttached) return;
+  const activeFrames = new Set(allFrameElements(document, host));
+  for (const frame of Array.from(frameLoadElements)) {
+    if (!activeFrames.has(frame)) {
+      frame.removeEventListener("load", onFrameLoad);
+      frameLoadElements.delete(frame);
+    }
+  }
+  for (const frame of activeFrames) {
+    if (!frameLoadElements.has(frame)) {
+      frame.addEventListener("load", onFrameLoad);
+      frameLoadElements.add(frame);
+    }
+  }
   const activeWindows = new Set<Window>();
   for (const doc of accessibleFrameDocuments(document, host)) {
     const win = doc.defaultView;
     if (!win || win === window) continue;
     activeWindows.add(win);
-    if (frameListeners.has(win)) continue;
+    const existing = frameListeners.get(win);
+    // WindowProxy identity survives same-origin reloads, so compare the attached Document too.
+    if (existing && existing.doc === doc) continue;
+    if (existing) detachFrameWindow(win);
     const handler = makeFrameCaptureHandler(win);
     try {
       addCaptureListeners(win, handler);
-      frameListeners.set(win, handler);
+      frameListeners.set(win, { doc, handler });
     } catch {
       // Cross-origin or closed frame.
     }
@@ -308,21 +390,29 @@ const detachListeners = () => {
   if (!listenersAttached) return;
   listenersAttached = false;
   removeCaptureListeners(window, onWindowCapture);
+  for (const frame of Array.from(frameLoadElements)) {
+    frame.removeEventListener("load", onFrameLoad);
+  }
+  frameLoadElements.clear();
   for (const win of Array.from(frameListeners.keys())) detachFrameWindow(win);
 };
 
 const start = () => {
   returnFocus = document.activeElement;
-  const openModal = findOpenModalDialog(host) !== null;
+  const openModal = findOpenModalDialog(host);
   activeAutoPopover = openModal ? null : findOpenAutoPopover(host);
-  promoteHost(activeAutoPopover);
+  const shields = inaccessibleFrameRects(document, host);
+  syncModalShields(shields, openModal);
+  promoteHost();
   setPickerCursor(true);
   attachListeners();
-  registry.set(pickerAtom, { ...off, active: true, frameShields: inaccessibleFrameRects(document, host) });
+  registry.set(pickerAtom, { ...off, active: true, frameShields: openModal ? [] : shields });
 };
 
 const stop = () => {
   closeModalDialog();
+  clearModalShields();
+  capturedNotePointer = null;
   if (returnFocus instanceof HTMLElement && returnFocus.isConnected && document.activeElement !== returnFocus) {
     returnFocus.focus({ preventScroll: true });
   }
@@ -428,7 +518,36 @@ const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
       stopEvent(event);
       return;
     }
+    if (event.type === "pointercancel") {
+      if (capturedNotePointer?.pointerId === (event as PointerEvent).pointerId) {
+        capturedNotePointer = null;
+      }
+      stopEvent(event, event.target !== host);
+      return;
+    }
+    if (event.type === "pointerup" && capturedNotePointer?.pointerId === (event as PointerEvent).pointerId) {
+      const pointerEvent = event as PointerEvent;
+      const button = capturedNotePointer.button;
+      capturedNotePointer = null;
+      stopEvent(event);
+      if (button && !button.disabled && button.isConnected) {
+        const under = shadow.elementFromPoint(pointerEvent.clientX, pointerEvent.clientY);
+        if (under && button.contains(under)) button.click();
+      }
+      return;
+    }
     if (event.target === host) {
+      if (event.type === "pointerdown") {
+        const pointerEvent = event as PointerEvent;
+        if (preserveAutoPopover(pointerEvent)) {
+          const under =
+            pointerEvent.button === 0 ? shadow.elementFromPoint(pointerEvent.clientX, pointerEvent.clientY) : null;
+          capturedNotePointer = {
+            pointerId: pointerEvent.pointerId,
+            button: under?.closest<HTMLButtonElement>("button:not([disabled])") ?? null,
+          };
+        }
+      }
       // Let native NotePanel controls run while blocking document capture-phase outside-click handlers.
       stopEvent(event, false);
       return;

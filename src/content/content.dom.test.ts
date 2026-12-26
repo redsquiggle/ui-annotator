@@ -5,7 +5,9 @@ import { GrabRequest } from "../grab/grab.models.ts";
 import {
   findOpenAutoPopover,
   findOpenModalDialog,
+  findOverlayMountBoundary,
   frameViewportOffset,
+  isInsideOpenAutoPopover,
   probeAttribute,
   saveGrab,
 } from "./content.dom.ts";
@@ -382,6 +384,47 @@ test("frameViewportOffset sums border, padding, and bounding rect across nested 
     async () => {
       expect(frameViewportOffset(topDoc)).toEqual({ x: 0, y: 0 });
       expect(frameViewportOffset(leafDoc)).toEqual({ x: 10 + 2 + 5 + 30 + 1 + 7, y: 20 + 3 + 6 + 40 + 4 + 8 });
+    },
+  );
+});
+
+test("findOverlayMountBoundary skips interactive tags and walks out of iframes; isInsideOpenAutoPopover checks ancestors", async () => {
+  const topDoc = makeFakeDoc();
+  const body = makeFakeElement(topDoc, "body");
+  const skip = makeFakeElement(topDoc, "ui-annotator", { parent: body });
+  const portal = makeFakeElement(topDoc, "div", { parent: body, popover: "auto", matches: [":popover-open"] });
+  const btn = makeFakeElement(topDoc, "button", { parent: portal });
+  const span = makeFakeElement(topDoc, "span", { parent: btn });
+  const iframe = makeFakeElement(topDoc, "iframe", { parent: portal });
+  const frameDoc = {
+    nodeType: 9,
+    ownerDocument: null,
+    defaultView: { frameElement: iframe },
+  } as unknown as FakeDoc;
+  const frameBtn = { ...makeFakeElement(topDoc, "button"), ownerDocument: frameDoc };
+  const topBtn = makeFakeElement(topDoc, "button", { parent: body });
+
+  Object.assign(topDoc, { body, documentElement: makeFakeElement(topDoc, "html") });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+    },
+    async () => {
+      // Skips interactive controls (button and span inside button) and lands on portal div.
+      expect(findOverlayMountBoundary(btn as unknown as Element, skip as unknown as Element)).toBe(
+        portal as unknown as HTMLElement,
+      );
+      expect(findOverlayMountBoundary(span as unknown as Element, skip as unknown as Element)).toBe(
+        portal as unknown as HTMLElement,
+      );
+      expect(findOverlayMountBoundary(frameBtn as unknown as Element, skip as unknown as Element)).toBe(
+        portal as unknown as HTMLElement,
+      );
+      expect(findOverlayMountBoundary(topBtn as unknown as Element, skip as unknown as Element)).toBeNull();
+      expect(isInsideOpenAutoPopover(btn as unknown as Element, skip as unknown as Element)).toBe(true);
+      expect(isInsideOpenAutoPopover(topBtn as unknown as Element, skip as unknown as Element)).toBe(false);
     },
   );
 });

@@ -108,24 +108,37 @@ const clickCenterOf = async (page: Page, selector: string, frameSelector?: strin
   await page.waitForTimeout(60);
 };
 
+const getShadowBox = async (page: Page, selector: string) => {
+  const box = await page.evaluate((sel) => {
+    const host = document.querySelector("ui-annotator");
+    if (!host) return null;
+    const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host);
+    const el = shadow?.querySelector(sel);
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, width: r.width, height: r.height };
+  }, selector);
+  if (!box || box.width === 0 || box.height === 0) throw new Error(`Missing shadow bounding box for ${selector}`);
+  return box;
+};
+
 const saveNote = async (page: Page, note: string, method: "click" | "enter" = "click") => {
-  await page.evaluate((value) => {
+  const taFocused = await page.evaluate(() => {
     const host = document.querySelector("ui-annotator")!;
     const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
-    const textarea = shadow.querySelector("textarea")!;
-    textarea.focus();
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
-    setter.call(textarea, value);
-    textarea.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-  }, note);
+    return shadow.activeElement?.localName === "textarea";
+  });
+  if (!taFocused) {
+    const taBox = await getShadowBox(page, "textarea");
+    await page.mouse.click(taBox.x + taBox.width / 2, taBox.y + taBox.height / 2);
+    await page.waitForTimeout(30);
+  }
+  await page.keyboard.type(note);
   if (method === "enter") {
     await page.keyboard.press("Enter");
   } else {
-    await page.evaluate(() => {
-      const host = document.querySelector("ui-annotator")!;
-      const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
-      shadow.querySelector<HTMLButtonElement>("button[type='submit']")!.click();
-    });
+    const saveBox = await getShadowBox(page, "button[type='submit']");
+    await page.mouse.click(saveBox.x + saveBox.width / 2, saveBox.y + saveBox.height / 2);
   }
   await page.waitForTimeout(80);
 };
@@ -314,6 +327,50 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
     );
   });
 
+  test("native popover=auto: preserves earlier-DOM sibling opened via programmatic showPopover({ source })", async () => {
+    await withPage(
+      "/native-popover-source-link",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;">
+          <div id="earlier-sub" popover="auto" style="position:fixed;left:280px;top:60px;padding:12px;">
+            <button id="earlier-sub-item">Earlier Sub Item</button>
+          </div>
+          <div id="parent" popover="auto" style="position:fixed;left:40px;top:40px;padding:16px;">
+            <button id="parent-item" style="display:block;margin-bottom:8px;">Parent Item</button>
+            <button id="source-btn">Open Source Sub</button>
+          </div>
+          <script>
+            window.parentClicks = 0;
+            document.getElementById("parent-item").addEventListener("click", () => window.parentClicks++);
+            const parent = document.getElementById("parent");
+            const sub = document.getElementById("earlier-sub");
+            const sourceBtn = document.getElementById("source-btn");
+            parent.showPopover();
+            sub.showPopover({ source: sourceBtn });
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectPicker(page);
+        expect(await page.evaluate(() => document.getElementById("parent")!.matches(":popover-open"))).toBe(true);
+        expect(await page.evaluate(() => document.getElementById("earlier-sub")!.matches(":popover-open"))).toBe(true);
+
+        await clickCenterOf(page, "#parent-item");
+        expect(await page.evaluate(() => document.getElementById("parent")!.matches(":popover-open"))).toBe(true);
+        expect(await page.evaluate(() => document.getElementById("earlier-sub")!.matches(":popover-open"))).toBe(true);
+
+        await saveNote(page, "Source-linked parent note");
+        const grabs = await waitForSavedCount(page, 1);
+        expect(grabs[0]?.note).toBe("Source-linked parent note");
+        expect(grabs[0]?.element.id).toBe("parent-item");
+        expect(await page.evaluate(() => document.getElementById("parent")!.matches(":popover-open"))).toBe(true);
+        expect(await page.evaluate(() => document.getElementById("earlier-sub")!.matches(":popover-open"))).toBe(true);
+        expect(await page.evaluate(() => (window as unknown as { parentClicks: number }).parentClicks)).toBe(0);
+      },
+    );
+  });
+
   test("late high-z-index JS modal portal with body pointer-events: none, focus traps, and capture outside-click", async () => {
     await withPage(
       "/js-modal-portal",
@@ -380,6 +437,52 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
         expect(grabs[0]?.note).toBe("JS modal note");
         expect(grabs[0]?.element.id).toBe("modal-target");
         expect(await page.evaluate(() => (window as unknown as { modalOpen: boolean }).modalOpen)).toBe(true);
+        expect(await page.evaluate(() => (window as unknown as { outsideDismisses: number }).outsideDismisses)).toBe(0);
+        // Host returns to documentElement on teardown.
+        expect(await page.evaluate(() => document.querySelector("ui-annotator")?.parentElement === document.documentElement)).toBe(
+          true,
+        );
+      },
+    );
+
+    // Also verify on first injection (no prior Escape/remount).
+    await withPage(
+      "/js-modal-portal-first-inject",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;">
+          <script>
+            document.body.style.pointerEvents = "none";
+            const modal = document.createElement("div");
+            modal.id = "js-modal";
+            modal.style.cssText =
+              "position:fixed;inset:80px;z-index:2147483647;background:#fff;border:2px solid #111;padding:24px;pointer-events:auto;";
+            modal.innerHTML = '<button id="modal-target">Modal Target</button>';
+            document.documentElement.append(modal);
+            window.modalOpen = true;
+            window.outsideDismisses = 0;
+            window.addEventListener(
+              "pointerdown",
+              (e) => {
+                if (window.modalOpen && !modal.contains(e.target)) {
+                  window.outsideDismisses++;
+                  window.modalOpen = false;
+                }
+              },
+              { capture: true },
+            );
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectPicker(page);
+        await clickCenterOf(page, "#modal-target");
+        await saveNote(page, "First inject modal note");
+        const grabs = await waitForSavedCount(page, 1);
+        expect(grabs[0]?.note).toBe("First inject modal note");
+        expect(grabs[0]?.element.id).toBe("modal-target");
+        expect(await page.evaluate(() => (window as unknown as { modalOpen: boolean }).modalOpen)).toBe(true);
+        expect(await page.evaluate(() => (window as unknown as { outsideDismisses: number }).outsideDismisses)).toBe(0);
       },
     );
   });
@@ -402,6 +505,16 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
               window.menuOpen = false;
               window.dismissReason = "focusout";
             });
+            window.addEventListener(
+              "pointerdown",
+              (e) => {
+                if (!menu.contains(e.target)) {
+                  window.menuOpen = false;
+                  window.dismissReason = "window-outside-pointerdown";
+                }
+              },
+              { capture: true },
+            );
             document.addEventListener(
               "pointerdown",
               (e) => {
@@ -474,20 +587,40 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
       <html>
         <body style="margin:0;padding:20px;">
           <iframe id="solo-frame" src="/frame-inner" style="width:260px;height:100px;border:3px solid #333;padding:4px;"></iframe>
-          <iframe id="sandbox-frame" sandbox="" srcdoc="<button>Sandboxed</button>" style="width:120px;height:60px;border:1px solid #999;"></iframe>
-          <dialog id="frame-dlg" style="width:320px;height:160px;padding:16px;">
-            <iframe id="dlg-frame" src="/frame-inner" style="width:260px;height:100px;border:2px solid #555;"></iframe>
+          <iframe id="sandbox-frame" sandbox="allow-scripts" srcdoc="<button id='solo-sb-btn' style='width:100px;height:40px;'>Sandboxed</button><script>document.getElementById('solo-sb-btn').addEventListener('click',()=>parent.postMessage('solo-sb-hit','*'))</script>" style="width:140px;height:70px;border:1px solid #999;"></iframe>
+          <dialog id="frame-dlg" style="width:360px;height:260px;padding:16px;">
+            <button id="dlg-normal-btn" style="display:block;margin-bottom:8px;">Dialog Normal</button>
+            <iframe id="dlg-frame" src="/frame-inner" style="width:260px;height:90px;border:2px solid #555;display:block;margin-bottom:8px;"></iframe>
+            <iframe id="dlg-sandbox-frame" sandbox="allow-scripts" srcdoc="<button id='dlg-sb-btn' style='width:120px;height:44px;'>Dlg Sandboxed</button><script>document.getElementById('dlg-sb-btn').addEventListener('click',()=>parent.postMessage('dlg-sb-hit','*'))</script>" style="width:160px;height:76px;border:2px solid #999;display:block;"></iframe>
           </dialog>
+          <script>
+            window.soloSbHits = 0;
+            window.dlgSbHits = 0;
+            window.dlgNormalClicks = 0;
+            document.getElementById("dlg-normal-btn").addEventListener("click", () => window.dlgNormalClicks++);
+            window.addEventListener("message", (e) => {
+              if (e.data === "solo-sb-hit") window.soloSbHits++;
+              if (e.data === "dlg-sb-hit") window.dlgSbHits++;
+            });
+          </script>
         </body>
       </html>`,
       async (page) => {
         await page.locator("#solo-frame").waitFor();
-        await page.waitForTimeout(80);
+        await page.waitForTimeout(100);
         await injectPicker(page);
-        // Cross-origin/sandboxed frame gets a transparent shield; same-origin frames use capture listeners.
+        // Standalone sandboxed frame gets a transparent shield; same-origin frames use capture listeners.
         expect((await getOverlayState(page))?.shieldCount).toBe(1);
 
-        // Standalone same-origin iframe (intercepted by data-layer).
+        // Real click on standalone sandboxed iframe is blocked and opens note panel targeting the iframe.
+        await clickCenterOf(page, "#sandbox-frame");
+        expect(await page.evaluate(() => (window as unknown as { soloSbHits: number }).soloSbHits)).toBe(0);
+        expect((await getOverlayState(page))?.formText).toContain("iframe#sandbox-frame");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+
+        // Standalone same-origin iframe (intercepted by frame capture listeners).
+        await injectPicker(page);
         await clickCenterOf(page, "#frame-btn", "#solo-frame");
         expect(
           await page.frameLocator("#solo-frame").locator("body").evaluate(() => (window as unknown as { frameClicks: number }).frameClicks),
@@ -498,9 +631,29 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
         expect(grabs[0]?.locator.some((hop) => hop.root === "frame")).toBe(true);
         expect(grabs[0]?.element.id).toBe("frame-btn");
 
-        // Same-origin iframe inside a native modal <dialog> (host outside dialog is inert, intercepted by frame listener).
+        // Open native modal <dialog> containing a normal button, same-origin iframe, and sandboxed iframe.
         await page.evaluate(() => (document.getElementById("frame-dlg") as HTMLDialogElement).showModal());
-        await page.waitForTimeout(60);
+        await page.waitForTimeout(80);
+        await injectPicker(page);
+
+        // Real click on sandboxed iframe inside modal <dialog> is blocked by non-inert modal shields.
+        await clickCenterOf(page, "#dlg-sandbox-frame");
+        await page.waitForTimeout(50);
+        expect(await page.evaluate(() => (window as unknown as { dlgSbHits: number }).dlgSbHits)).toBe(0);
+        expect((await getOverlayState(page))?.hasModalDialog).toBe(true);
+        expect((await getOverlayState(page))?.formText).toContain("iframe#dlg-sandbox-frame");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+
+        // Normal button inside the same modal remains pickable.
+        await injectPicker(page);
+        await clickCenterOf(page, "#dlg-normal-btn");
+        expect(await page.evaluate(() => (window as unknown as { dlgNormalClicks: number }).dlgNormalClicks)).toBe(0);
+        expect((await getOverlayState(page))?.formText).toContain("button#dlg-normal-btn");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+
+        // Same-origin iframe inside the same modal remains pickable and saveable.
         await injectPicker(page);
         await clickCenterOf(page, "#frame-btn", "#dlg-frame");
         expect(
@@ -512,6 +665,83 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
         grabs = await waitForSavedCount(page, 2);
         expect(grabs[1]?.note).toBe("Modal iframe note");
         expect(grabs[1]?.locator.some((hop) => hop.root === "frame")).toBe(true);
+      },
+    );
+  });
+
+  test("same-origin iframe reload while picking reattaches capture listeners immediately", async () => {
+    pages.set(
+      "/frame-reload-inner",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:12px;">
+          <button id="reload-btn" style="padding:10px 16px;">Reload Frame Button</button>
+          <script>
+            window.reloadFrameClicks = 0;
+            document.getElementById("reload-btn").addEventListener("click", () => window.reloadFrameClicks++);
+          </script>
+        </body>
+      </html>`,
+    );
+
+    await withPage(
+      "/iframe-reload",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:20px;">
+          <iframe id="reload-frame" src="/frame-reload-inner" style="width:260px;height:100px;border:2px solid #333;"></iframe>
+        </body>
+      </html>`,
+      async (page) => {
+        await page.locator("#reload-frame").waitFor();
+        await page.waitForTimeout(80);
+        await injectPicker(page);
+
+        // Reload iframe while picking and click immediately WITHOUT moving mouse over top document first.
+        await page.evaluate(() => {
+          const frame = document.getElementById("reload-frame") as HTMLIFrameElement;
+          return new Promise<void>((resolve) => {
+            frame.addEventListener("load", () => resolve(), { once: true });
+            frame.contentWindow!.location.reload();
+          });
+        });
+        await page.waitForTimeout(40);
+        const btnBox = (await page.frameLocator("#reload-frame").locator("#reload-btn").boundingBox())!;
+        await page.mouse.click(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
+        await page.waitForTimeout(60);
+        expect(
+          await page
+            .frameLocator("#reload-frame")
+            .locator("body")
+            .evaluate(() => (window as unknown as { reloadFrameClicks: number }).reloadFrameClicks),
+        ).toBe(0);
+        expect((await getOverlayState(page))?.formText).toContain("button#reload-btn");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(50);
+
+        // Reload again while picking, move mouse over top document first, then click and save.
+        await injectPicker(page);
+        await page.evaluate(() => {
+          const frame = document.getElementById("reload-frame") as HTMLIFrameElement;
+          return new Promise<void>((resolve) => {
+            frame.addEventListener("load", () => resolve(), { once: true });
+            frame.contentWindow!.location.reload();
+          });
+        });
+        await page.mouse.move(10, 10);
+        await page.waitForTimeout(40);
+        await clickCenterOf(page, "#reload-btn", "#reload-frame");
+        expect(
+          await page
+            .frameLocator("#reload-frame")
+            .locator("body")
+            .evaluate(() => (window as unknown as { reloadFrameClicks: number }).reloadFrameClicks),
+        ).toBe(0);
+        expect((await getOverlayState(page))?.formText).toContain("button#reload-btn");
+        await saveNote(page, "Reloaded iframe note");
+        const grabs = await waitForSavedCount(page, 1);
+        expect(grabs[0]?.note).toBe("Reloaded iframe note");
+        expect(grabs[0]?.locator.some((hop) => hop.root === "frame")).toBe(true);
       },
     );
   });
