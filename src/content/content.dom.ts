@@ -13,12 +13,27 @@ const frameDocument = (element: Element) =>
   isFrame(element) ? (element as HTMLIFrameElement).contentDocument : null;
 
 // Reaches closed shadow roots too.
-const shadowOf = (element: Element) =>
+export const shadowOf = (element: Element) =>
   element.namespaceURI === XHTML ? chrome.dom.openOrClosedShadowRoot(element as HTMLElement) : null;
 
 const isShadowRoot = (node: Node): node is ShadowRoot => "host" in node && node.nodeType === 11;
 
 const frameOf = (document: Document) => document.defaultView?.frameElement ?? null;
+
+/** Open and closed shadow roots containing `element`, across nested shadow hosts and same-origin frames. */
+export const enclosingShadowRoots = (element: Element): Array<ShadowRoot> => {
+  const roots: Array<ShadowRoot> = [];
+  for (let current: Element | null = element; current; ) {
+    const root = current.getRootNode();
+    if (isShadowRoot(root)) {
+      roots.push(root);
+      current = root.host;
+    } else {
+      current = frameOf(current.ownerDocument);
+    }
+  }
+  return roots;
+};
 
 /** The element hosting `element`'s shadow root or frame document, if any. */
 const hostOf = (element: Element) => {
@@ -223,7 +238,7 @@ const assignedSlotOf = (node: Element): Element | null => {
   return null;
 };
 
-const enclosingModalDialog = (element: Element, skip?: Element): Element | null => {
+export const enclosingModalDialog = (element: Element, skip?: Element): Element | null => {
   for (let node: Element | null = element; node; ) {
     if (node.ownerDocument === document && node !== skip && node.localName === "dialog" && node.matches(":modal")) {
       return node;
@@ -605,7 +620,7 @@ export const scrollElementIntoView = (element: Element): void => {
     chain.unshift(current);
   }
   for (const node of chain) {
-    node.scrollIntoView?.({ block: "center", inline: "nearest" });
+    node.scrollIntoView?.({ block: "center", inline: "nearest", behavior: "instant" });
   }
 };
 

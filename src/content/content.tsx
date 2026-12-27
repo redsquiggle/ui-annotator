@@ -3,13 +3,15 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { createRoot } from "react-dom/client";
 
-import type { PageAnnotation, Rect } from "../grab/grab.models.ts";
+import { type PageAnnotation, pageUrlKey, type Rect } from "../grab/grab.models.ts";
 import {
   accessibleFrameDocuments,
   allFrameElements,
   type BoxModel,
   boxModel,
   deepestAt,
+  enclosingModalDialog,
+  enclosingShadowRoots,
   findOpenAutoPopover,
   findOpenAutoPopovers,
   findOpenModalDialog,
@@ -25,14 +27,17 @@ import {
   saveGrab,
   scrollElementIntoView,
   scrollFrom,
+  shadowOf,
   step,
 } from "./content.dom.ts";
 import {
   AnnotationOutline,
+  type EditButtonPosition,
   Inspect,
   NotePanel,
   overlayStyles,
   PickerHint,
+  resolveEditButtonPositions,
   Selection,
   Toast,
 } from "./overlay.component.tsx";
@@ -47,14 +52,20 @@ export type ContentCommand =
   | { readonly type: "toggle-picker" }
   | {
       readonly type: "sync-annotations";
+      readonly pageKey: string;
       readonly showOutlines: boolean;
       readonly annotations: ReadonlyArray<PageAnnotation>;
     }
   | {
       readonly type: "probe-grabs";
+      readonly pageKey: string;
       readonly annotations: ReadonlyArray<Pick<PageAnnotation, "id" | "locator">>;
     }
-  | { readonly type: "open-grab-editor"; readonly annotation: PageAnnotation };
+  | {
+      readonly type: "open-grab-editor";
+      readonly pageKey: string;
+      readonly annotation: PageAnnotation;
+    };
 
 type Target = {
   readonly element: Element;
@@ -76,7 +87,7 @@ type Picker = {
   readonly useModalDialog: boolean;
   readonly frameShields: ReadonlyArray<Rect>;
 };
-type Outline = { readonly id: string; readonly rect: Rect };
+type Outline = { readonly id: string; readonly rect: Rect; readonly buttonPos: EditButtonPosition };
 
 declare global {
   // oxlint-disable-next-line no-var -- an isolated-world global marks an existing injection.
@@ -150,8 +161,16 @@ let outlineNeedsResolve = false;
 let outlineResizeObserver: ResizeObserver | undefined;
 const observedResizeElements = new Set<Element>();
 const outlineMutationObservers = new Map<Document, MutationObserver>();
+const outlineShadowObservers = new Map<ShadowRoot, MutationObserver>();
 const outlineFrameWindows = new Map<Window, OutlineFrameEntry>();
 const outlineFrameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
+
+const OUTLINE_OBSERVER_OPTIONS: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["style", "class", "hidden", "open", "inert"],
+};
 
 const set = (patch: Partial<Picker>) => registry.set(pickerAtom, { ...registry.get(pickerAtom), ...patch });
 
@@ -223,8 +242,17 @@ const syncModalShields = (shields: ReadonlyArray<FrameShield>, hasOpenModal: boo
   }
 };
 
-const promoteHost = (mountParent: HTMLElement = document.documentElement) => {
-  const safeParent = isDocumentMountable(mountParent) ? mountParent : document.documentElement;
+const resolveSafeHostParent = (mountParent: HTMLElement, allowShadowParent: boolean): HTMLElement => {
+  if (allowShadowParent) {
+    return mountParent === document.documentElement || shadowOf(mountParent) === null
+      ? mountParent
+      : document.documentElement;
+  }
+  return isDocumentMountable(mountParent) ? mountParent : document.documentElement;
+};
+
+const promoteHost = (mountParent: HTMLElement = document.documentElement, allowShadowParent = false) => {
+  const safeParent = resolveSafeHostParent(mountParent, allowShadowParent);
   if (host.matches(":popover-open")) host.hidePopover();
   if (host.parentElement !== safeParent) safeParent.append(host);
   // Keep host as popover="manual" so opening it never light-dismisses auto popovers whose
@@ -234,9 +262,10 @@ const promoteHost = (mountParent: HTMLElement = document.documentElement) => {
   host.showPopover();
 };
 
-const ensureHostPromoted = () => {
-  if (host.parentElement !== document.documentElement || !host.matches(":popover-open") || host.popover !== "manual") {
-    promoteHost();
+const ensureHostPromoted = (mountParent: HTMLElement = document.documentElement, allowShadowParent = false) => {
+  const safeParent = resolveSafeHostParent(mountParent, allowShadowParent);
+  if (host.parentElement !== safeParent || !host.matches(":popover-open") || host.popover !== "manual") {
+    promoteHost(safeParent, allowShadowParent);
   }
 };
 
@@ -260,7 +289,9 @@ const sameOutlines = (a: ReadonlyArray<Outline>, b: ReadonlyArray<Outline>) => {
       left.rect.x !== right.rect.x ||
       left.rect.y !== right.rect.y ||
       left.rect.width !== right.rect.width ||
-      left.rect.height !== right.rect.height
+      left.rect.height !== right.rect.height ||
+      left.buttonPos.x !== right.buttonPos.x ||
+      left.buttonPos.y !== right.buttonPos.y
     ) {
       return false;
     }
@@ -311,13 +342,29 @@ const onOutlineMutations = (records: ReadonlyArray<MutationRecord>) => {
 const observeOutlineDocument = (doc: Document) => {
   if (outlineMutationObservers.has(doc) || !doc.documentElement) return;
   const observer = new MutationObserver(onOutlineMutations);
-  observer.observe(doc.documentElement, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["style", "class", "hidden", "open", "inert"],
-  });
+  observer.observe(doc.documentElement, OUTLINE_OBSERVER_OPTIONS);
   outlineMutationObservers.set(doc, observer);
+};
+
+const syncOutlineShadowObservers = (targets: ReadonlyArray<Element>) => {
+  if (!outlineObserversAttached) return;
+  const activeRoots = new Set<ShadowRoot>();
+  for (const element of targets) {
+    if (!element.isConnected) continue;
+    for (const root of enclosingShadowRoots(element)) activeRoots.add(root);
+  }
+  for (const [root, observer] of Array.from(outlineShadowObservers.entries())) {
+    if (!activeRoots.has(root) || !root.host.isConnected) {
+      observer.disconnect();
+      outlineShadowObservers.delete(root);
+    }
+  }
+  for (const root of activeRoots) {
+    if (outlineShadowObservers.has(root)) continue;
+    const observer = new MutationObserver(onOutlineMutations);
+    observer.observe(root, OUTLINE_OBSERVER_OPTIONS);
+    outlineShadowObservers.set(root, observer);
+  }
 };
 
 const detachOutlineFrameWindow = (win: Window) => {
@@ -417,6 +464,8 @@ const detachOutlineObservers = () => {
   for (const win of Array.from(outlineFrameWindows.keys())) detachOutlineFrameWindow(win);
   for (const observer of outlineMutationObservers.values()) observer.disconnect();
   outlineMutationObservers.clear();
+  for (const observer of outlineShadowObservers.values()) observer.disconnect();
+  outlineShadowObservers.clear();
   outlineResizeObserver?.disconnect();
   outlineResizeObserver = undefined;
   observedResizeElements.clear();
@@ -432,7 +481,10 @@ const refreshOutlines = (forceResolve = false) => {
     return;
   }
   attachOutlineObservers();
-  const next: Array<Outline> = [];
+  const activeModal = findOpenModalDialog(host);
+  const resolvedTargets: Array<Element> = [];
+  if (activeModal) resolvedTargets.push(activeModal);
+  const candidateOutlines: Array<{ readonly id: string; readonly rect: Rect }> = [];
   const renderedElements: Array<Element> = [];
   for (const annotation of syncedAnnotations) {
     let element = resolvedElements.get(annotation.id);
@@ -440,18 +492,32 @@ const refreshOutlines = (forceResolve = false) => {
       element = resolveLocator(annotation.locator, document);
       resolvedElements.set(annotation.id, element);
     }
-    if (!element || !isElementRendered(element)) continue;
+    if (!element) continue;
+    resolvedTargets.push(element);
+    if (activeModal && enclosingModalDialog(element, host) !== activeModal) continue;
+    if (!isElementRendered(element)) continue;
     const rect = geometry(element);
     if (rect.width < 1 || rect.height < 1) continue;
     renderedElements.push(element);
-    next.push({ id: annotation.id, rect });
+    candidateOutlines.push({ id: annotation.id, rect });
   }
+  syncOutlineShadowObservers(resolvedTargets);
   syncResizeTargets(renderedElements);
+  const buttonPositions = resolveEditButtonPositions(
+    candidateOutlines.map((outline) => outline.rect),
+    { width: window.innerWidth, height: window.innerHeight },
+  );
+  const next: Array<Outline> = candidateOutlines.map((outline, index) => ({
+    id: outline.id,
+    rect: outline.rect,
+    buttonPos: buttonPositions[index]!,
+  }));
   if (!sameOutlines(registry.get(outlinesAtom), next)) {
     registry.set(outlinesAtom, next);
   }
   if (next.length > 0 || registry.get(toastAtom)) {
-    ensureHostPromoted();
+    const mountParent = activeModal instanceof HTMLElement ? activeModal : document.documentElement;
+    ensureHostPromoted(mountParent, activeModal !== null);
   } else if (!registry.get(pickerAtom).active) {
     demoteHost();
   }
@@ -822,7 +888,8 @@ const stop = () => {
   if (shouldShowOutlines()) {
     refreshOutlines(true);
   } else if (registry.get(toastAtom)) {
-    ensureHostPromoted();
+    const activeModal = findOpenModalDialog(host);
+    ensureHostPromoted(activeModal instanceof HTMLElement ? activeModal : document.documentElement, activeModal !== null);
   } else {
     demoteHost();
   }
@@ -1119,7 +1186,13 @@ const Overlay = () => {
     <>
       {!active &&
         outlines.map((outline) => (
-          <AnnotationOutline key={outline.id} id={outline.id} rect={outline.rect} onEdit={editAnnotation} />
+          <AnnotationOutline
+            key={outline.id}
+            id={outline.id}
+            rect={outline.rect}
+            buttonPos={outline.buttonPos}
+            onEdit={editAnnotation}
+          />
         ))}
       {active &&
         !selected &&
@@ -1159,13 +1232,25 @@ const handleCommand = (
       respond({ ok: true });
       return false;
     case "sync-annotations":
+      if (pageUrlKey(location.href) !== command.pageKey) {
+        respond({ ok: false, message: "Page changed." });
+        return false;
+      }
       applySyncAnnotations(command.showOutlines, command.annotations);
       respond({ ok: true });
       return false;
     case "probe-grabs":
+      if (pageUrlKey(location.href) !== command.pageKey) {
+        respond({ ok: false, message: "Page changed." });
+        return false;
+      }
       respond({ ok: true, ids: probeGrabs(command.annotations) });
       return false;
     case "open-grab-editor":
+      if (pageUrlKey(location.href) !== command.pageKey) {
+        respond({ ok: false, message: "Page changed." });
+        return false;
+      }
       respond(openGrabEditor(command.annotation));
       return false;
     default:
@@ -1187,7 +1272,13 @@ if (!globalThis.uiAnnotatorInitialized) {
   );
   registry.subscribe(toastAtom, (message) => {
     if (message) {
-      if (!registry.get(pickerAtom).active) ensureHostPromoted();
+      if (!registry.get(pickerAtom).active) {
+        const activeModal = findOpenModalDialog(host);
+        ensureHostPromoted(
+          activeModal instanceof HTMLElement ? activeModal : document.documentElement,
+          activeModal !== null,
+        );
+      }
       setTimeout(() => {
         if (registry.get(toastAtom) === message) registry.set(toastAtom, undefined);
       }, 3000);

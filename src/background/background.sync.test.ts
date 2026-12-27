@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
 
-import { type Grab, grabStorageKey } from "../grab/grab.models.ts";
+import { type Grab, grabStorageKey, pageUrlKey } from "../grab/grab.models.ts";
 import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY } from "../settings/settings.models.ts";
 import {
   annotationsForUrl,
+  clearTabSyncGeneration,
   deleteGrab,
   isHttpUrl,
   syncAllTabAnnotations,
@@ -49,8 +50,8 @@ const createMockLocks = () => {
 };
 
 type TabCall = {
-  injected: Array<{ tabId: number; files: Array<string> }>;
-  messages: Array<{ tabId: number; message: unknown }>;
+  injected: Array<{ tabId: number; files: Array<string>; frameIds?: Array<number> }>;
+  messages: Array<{ tabId: number; message: unknown; options?: unknown }>;
 };
 
 const withMockChrome = async (
@@ -58,6 +59,10 @@ const withMockChrome = async (
   options: {
     tabs?: Array<{ id: number; url?: string }>;
     injectedTabIds?: Set<number>;
+    frameInfo?: (tabId: number) => { documentId: string; url: string } | undefined;
+    onBeforeInject?: (tabId: number) => void;
+    onAfterInject?: (tabId: number) => void;
+    onReadStorage?: (keys: null | string | ReadonlyArray<string>) => Promise<void> | void;
   },
   run: (data: Record<string, unknown>, calls: TabCall) => Promise<void>,
 ) => {
@@ -65,6 +70,17 @@ const withMockChrome = async (
   const calls: TabCall = { injected: [], messages: [] };
   const injectedTabIds = options.injectedTabIds ?? new Set<number>();
   const tabs = options.tabs ?? [];
+  const docIds = new Map<number, string>();
+  const defaultFrameInfo = (tabId: number) => {
+    const tab = tabs.find((entry) => entry.id === tabId);
+    if (!tab?.url) return undefined;
+    let docId = docIds.get(tabId);
+    if (!docId) {
+      docId = `doc-${tabId}`;
+      docIds.set(tabId, docId);
+    }
+    return { documentId: docId, url: tab.url };
+  };
 
   const previousChrome = Object.getOwnPropertyDescriptor(globalThis, "chrome");
   const previousLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
@@ -75,6 +91,7 @@ const withMockChrome = async (
       storage: {
         local: {
           get: async (keys: null | string | ReadonlyArray<string>) => {
+            await options.onReadStorage?.(keys);
             if (keys === null) return structuredClone(data);
             if (typeof keys === "string") {
               return keys in data ? { [keys]: structuredClone(data[keys]) } : {};
@@ -99,8 +116,8 @@ const withMockChrome = async (
       },
       tabs: {
         query: async () => tabs,
-        sendMessage: async (tabId: number, message: unknown) => {
-          calls.messages.push({ tabId, message });
+        sendMessage: async (tabId: number, message: unknown, sendOptions?: unknown) => {
+          calls.messages.push({ tabId, message, ...(sendOptions !== undefined ? { options: sendOptions } : {}) });
           if (!injectedTabIds.has(tabId)) {
             throw new Error("Could not establish connection. Receiving end does not exist.");
           }
@@ -108,10 +125,25 @@ const withMockChrome = async (
         },
       },
       scripting: {
-        executeScript: async ({ target, files }: { target: { tabId: number }; files: Array<string> }) => {
-          calls.injected.push({ tabId: target.tabId, files });
+        executeScript: async ({
+          target,
+          files,
+          func,
+        }: {
+          target: { tabId: number; frameIds?: Array<number> };
+          files?: Array<string>;
+          func?: () => unknown;
+        }) => {
+          if (func) {
+            const info = (options.frameInfo ?? defaultFrameInfo)(target.tabId);
+            return info ? [{ frameId: 0, documentId: info.documentId, result: info.url }] : [];
+          }
+          options.onBeforeInject?.(target.tabId);
+          calls.injected.push({ tabId: target.tabId, files: files ?? [], ...(target.frameIds ? { frameIds: target.frameIds } : {}) });
           injectedTabIds.add(target.tabId);
-          return [];
+          const info = (options.frameInfo ?? defaultFrameInfo)(target.tabId);
+          options.onAfterInject?.(target.tabId);
+          return info ? [{ frameId: 0, documentId: info.documentId }] : [];
         },
       },
     },
@@ -230,12 +262,21 @@ test("togglePickerOnTab injects content.js and sends toggle-picker", async () =>
 
 test("syncTabAnnotations injects only when showOutlines is true and matching saved grabs exist", async () => {
   const grab = makeGrab("g1");
+  const checkoutKey = pageUrlKey("https://example.test/checkout#hash");
+  const emptyKey = pageUrlKey("https://example.test/empty");
   await withMockChrome(
     {
       [grabStorageKey("g1")]: grab,
       [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: true },
     },
-    { injectedTabIds: new Set([3]) },
+    {
+      tabs: [
+        { id: 2, url: "https://example.test/empty" },
+        { id: 3, url: "https://example.test/empty" },
+        { id: 4, url: "https://example.test/checkout#hash" },
+      ],
+      injectedTabIds: new Set([3]),
+    },
     async (_data, calls) => {
       // Non-http tab skipped.
       await syncTabAnnotations(1, "chrome://extensions");
@@ -246,24 +287,27 @@ test("syncTabAnnotations injects only when showOutlines is true and matching sav
       await syncTabAnnotations(2, "https://example.test/empty");
       expect(calls.injected).toHaveLength(0);
 
-      // Already-injected tab with no matching grabs still receives sync message to clear outlines.
+      // Already-injected tab with no matching grabs still receives sync message bound to documentId.
       await syncTabAnnotations(3, "https://example.test/empty");
       expect(calls.injected).toHaveLength(0);
       expect(calls.messages.at(-1)).toEqual({
         tabId: 3,
-        message: { type: "sync-annotations", showOutlines: true, annotations: [] },
+        message: { type: "sync-annotations", pageKey: emptyKey, showOutlines: true, annotations: [] },
+        options: { frameId: 0, documentId: "doc-3" },
       });
 
-      // Un-injected tab WITH matching grabs gets injected then synced with PageAnnotation payload.
+      // Un-injected tab WITH matching grabs gets injected into top frame then synced with documentId + pageKey.
       await syncTabAnnotations(4, "https://example.test/checkout#hash");
-      expect(calls.injected).toEqual([{ tabId: 4, files: ["content.js"] }]);
+      expect(calls.injected).toEqual([{ tabId: 4, files: ["content.js"], frameIds: [0] }]);
       expect(calls.messages.at(-1)).toEqual({
         tabId: 4,
         message: {
           type: "sync-annotations",
+          pageKey: checkoutKey,
           showOutlines: true,
           annotations: [{ id: "g1", note: "Note g1", locator: grab.locator }],
         },
+        options: { frameId: 0, documentId: "doc-4" },
       });
     },
   );
@@ -286,8 +330,102 @@ test("syncTabAnnotations injects only when showOutlines is true and matching sav
       expect(calls.injected).toHaveLength(0);
       expect(calls.messages).toContainEqual({
         tabId: 11,
-        message: { type: "sync-annotations", showOutlines: false, annotations: [] },
+        message: {
+          type: "sync-annotations",
+          pageKey: pageUrlKey("https://example.test/checkout"),
+          showOutlines: false,
+          annotations: [],
+        },
+        options: { frameId: 0, documentId: "doc-11" },
       });
+    },
+  );
+});
+
+test("syncTabAnnotations aborts retry when URL or document changes or a newer sync supersedes it", async () => {
+  const grab = makeGrab("g1");
+  let frameState = { documentId: "doc-a", url: "https://example.test/checkout" };
+  let probeCount = 0;
+
+  // 1. Tab navigates from page A to page B after failed initial send -> does not inject or send to B.
+  await withMockChrome(
+    {
+      [grabStorageKey("g1")]: grab,
+      [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: true },
+    },
+    {
+      frameInfo: () => {
+        probeCount += 1;
+        if (probeCount >= 2) {
+          frameState = { documentId: "doc-b", url: "https://other.test/private" };
+        }
+        return frameState;
+      },
+    },
+    async (_data, calls) => {
+      await syncTabAnnotations(20, "https://example.test/checkout");
+      expect(calls.injected).toHaveLength(0);
+      expect(calls.messages).toHaveLength(1);
+      expect(calls.messages[0]).toMatchObject({ tabId: 20, options: { frameId: 0, documentId: "doc-a" } });
+    },
+  );
+
+  // 2. Same-document SPA navigation happens during injection -> retry is aborted.
+  let spaState = { documentId: "doc-a", url: "https://example.test/checkout" };
+  await withMockChrome(
+    {
+      [grabStorageKey("g1")]: grab,
+      [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: true },
+    },
+    {
+      frameInfo: () => spaState,
+      onAfterInject: () => {
+        spaState = { documentId: "doc-a", url: "https://example.test/account" };
+      },
+    },
+    async (_data, calls) => {
+      await syncTabAnnotations(21, "https://example.test/checkout");
+      expect(calls.injected).toHaveLength(1);
+      expect(calls.messages).toHaveLength(1);
+      expect(calls.messages[0]).toMatchObject({ tabId: 21, options: { frameId: 0, documentId: "doc-a" } });
+    },
+  );
+
+  // 3. A newer navigation (even to a non-HTTP URL) supersedes an in-flight sync for the same tabId.
+  let releaseRead!: () => void;
+  const readPaused = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let started = false;
+  let signalStarted!: () => void;
+  const readStarted = new Promise<void>((resolve) => {
+    signalStarted = resolve;
+  });
+
+  await withMockChrome(
+    {
+      [grabStorageKey("g1")]: grab,
+      [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: true },
+    },
+    {
+      tabs: [{ id: 22, url: "https://example.test/checkout" }],
+      injectedTabIds: new Set([22]),
+      onReadStorage: async () => {
+        if (!started) {
+          started = true;
+          signalStarted();
+          await readPaused;
+        }
+      },
+    },
+    async (_data, calls) => {
+      const older = syncTabAnnotations(22, "https://example.test/checkout");
+      await readStarted;
+      await syncTabAnnotations(22, "chrome://settings");
+      releaseRead();
+      await older;
+      expect(calls.messages).toHaveLength(0);
+      clearTabSyncGeneration(22);
     },
   );
 });

@@ -15,6 +15,74 @@ const dangerHover = "#fef2f2";
 const accent = "#2563eb";
 const editButtonSize = 24;
 const editEdgeMargin = 4;
+const editButtonGap = 4;
+const editButtonStep = editButtonSize + editButtonGap;
+
+export type EditButtonPosition = { readonly x: number; readonly y: number };
+
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(Math.max(value, min), Math.max(min, max));
+
+export const editButtonPosition = (
+  rect: Rect,
+  viewport: { readonly width: number; readonly height: number },
+): EditButtonPosition => ({
+  x: clamp(
+    rect.x + rect.width + 3 - editButtonSize / 2,
+    editEdgeMargin,
+    viewport.width - editButtonSize - editEdgeMargin,
+  ),
+  y: clamp(
+    rect.y - 3 - editButtonSize / 2,
+    editEdgeMargin,
+    viewport.height - editButtonSize - editEdgeMargin,
+  ),
+});
+
+const buttonsCollide = (a: EditButtonPosition, b: EditButtonPosition) =>
+  Math.abs(a.x - b.x) < editButtonSize + 2 && Math.abs(a.y - b.y) < editButtonSize + 2;
+
+/** Places each outline's edit button near its top-right corner, offsetting colliding buttons inside the viewport. */
+export const resolveEditButtonPositions = (
+  rects: ReadonlyArray<Rect>,
+  viewport: { readonly width: number; readonly height: number },
+): Array<EditButtonPosition> => {
+  const placed: Array<EditButtonPosition> = [];
+  const maxX = Math.max(editEdgeMargin, viewport.width - editButtonSize - editEdgeMargin);
+  const maxY = Math.max(editEdgeMargin, viewport.height - editButtonSize - editEdgeMargin);
+
+  for (const rect of rects) {
+    const ideal = editButtonPosition(rect, viewport);
+    let chosen: EditButtonPosition | undefined;
+    if (!placed.some((other) => buttonsCollide(ideal, other))) {
+      chosen = ideal;
+    } else {
+      for (let row = 0; row < 20 && !chosen; row += 1) {
+        const y = clamp(ideal.y + row * editButtonStep, editEdgeMargin, maxY);
+        const startX = row === 0 ? ideal.x - editButtonStep : maxX;
+        for (let x = startX; x >= editEdgeMargin; x -= editButtonStep) {
+          const candidate = { x: clamp(x, editEdgeMargin, maxX), y };
+          if (!placed.some((other) => buttonsCollide(candidate, other))) {
+            chosen = candidate;
+            break;
+          }
+        }
+        if (!chosen && row === 0) {
+          for (let x = ideal.x + editButtonStep; x <= maxX; x += editButtonStep) {
+            const candidate = { x, y };
+            if (!placed.some((other) => buttonsCollide(candidate, other))) {
+              chosen = candidate;
+              break;
+            }
+          }
+        }
+      }
+      chosen ??= ideal;
+    }
+    placed.push(chosen);
+  }
+  return placed;
+};
 const font = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 // The tooltip and note panel follow these boxes with CSS anchor positioning. Each tries below or
 // above, then the other side, and finally pins itself inside the viewport (overlay.css).
@@ -115,10 +183,14 @@ const styles = stylex.create({
     borderRadius: 6,
     boxShadow: "0 0 0 1px oklch(100% 0 0 / 0.75)",
   }),
-  annotationEditButton: (rect: Rect) => ({
+  annotationEditButton: (rect: Rect, buttonPos?: EditButtonPosition) => ({
     position: "fixed",
-    left: `clamp(${editEdgeMargin}px, ${rect.x + rect.width + 3 - editButtonSize / 2}px, calc(100vw - ${editButtonSize + editEdgeMargin}px))`,
-    top: `clamp(${editEdgeMargin}px, ${rect.y - 3 - editButtonSize / 2}px, calc(100vh - ${editButtonSize + editEdgeMargin}px))`,
+    left: buttonPos
+      ? `${buttonPos.x}px`
+      : `clamp(${editEdgeMargin}px, ${rect.x + rect.width + 3 - editButtonSize / 2}px, calc(100vw - ${editButtonSize + editEdgeMargin}px))`,
+    top: buttonPos
+      ? `${buttonPos.y}px`
+      : `clamp(${editEdgeMargin}px, ${rect.y - 3 - editButtonSize / 2}px, calc(100vh - ${editButtonSize + editEdgeMargin}px))`,
     width: editButtonSize,
     height: editButtonSize,
     padding: 0,
@@ -277,10 +349,12 @@ export const Selection = ({ rect }: { rect: Rect }) => <div {...stylex.props(sty
 export const AnnotationOutline = ({
   id,
   rect,
+  buttonPos,
   onEdit,
 }: {
   readonly id: string;
   readonly rect: Rect;
+  readonly buttonPos?: EditButtonPosition | undefined;
   readonly onEdit: (id: string) => void;
 }) => (
   <>
@@ -290,7 +364,7 @@ export const AnnotationOutline = ({
       data-annotation-edit={id}
       aria-label="Edit annotation"
       title="Edit annotation"
-      {...stylex.props(styles.annotationEditButton(rect))}
+      {...stylex.props(styles.annotationEditButton(rect, buttonPos))}
       onPointerDown={(event) => event.stopPropagation()}
       onClick={(event) => {
         event.stopPropagation();

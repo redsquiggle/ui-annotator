@@ -156,59 +156,149 @@ const matchingSavedAnnotations = (grabs: ReadonlyArray<Grab>, url: string): Arra
 const sameIdSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
   a.size === b.size && [...a].every((id) => b.has(id));
 
-const sendToTabWithInjection = async <T>(tabId: number, message: ContentCommand): Promise<T | undefined> => {
-  try {
-    return await chrome.tabs.sendMessage(tabId, message);
-  } catch {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
-    return await chrome.tabs.sendMessage(tabId, message);
-  }
+type AnnotationCommand = Exclude<ContentCommand, { readonly type: "toggle-picker" }>;
+
+export type TopFrameInfo = { readonly documentId: string; readonly url: string };
+
+/** Reads the live top-frame documentId and URL using existing `scripting` permissions. */
+export const getTopFrameInfo = async (tabId: number): Promise<TopFrameInfo | undefined> => {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [0] },
+    func: () => location.href,
+  });
+  const top = results?.[0];
+  if (!top?.documentId || typeof top.result !== "string") return undefined;
+  return { documentId: top.documentId, url: top.result };
 };
 
-const probeActiveTabGrabs = async (): Promise<ReadonlySet<string>> => {
+/**
+ * Sends an annotation command only to the verified live top-frame document matching
+ * `expectedPageKey`. Re-verifies before and after optional injection, and binds
+ * `chrome.tabs.sendMessage` to `{ frameId: 0, documentId }`.
+ */
+export const sendAnnotationToTab = async <T>(
+  tabId: number,
+  expectedPageKey: string,
+  message: AnnotationCommand,
+  options: { readonly injectIfMissing: boolean; readonly isStale?: () => boolean },
+): Promise<T | undefined> => {
+  if (options.isStale?.()) return undefined;
+  const initial = await getTopFrameInfo(tabId);
+  if (!initial || options.isStale?.() || pageUrlKey(initial.url) !== expectedPageKey) return undefined;
+  try {
+    return await chrome.tabs.sendMessage(tabId, message, { frameId: 0, documentId: initial.documentId });
+  } catch {
+    if (!options.injectIfMissing || options.isStale?.()) return undefined;
+  }
+  const beforeInject = await getTopFrameInfo(tabId);
+  if (!beforeInject || options.isStale?.() || pageUrlKey(beforeInject.url) !== expectedPageKey) return undefined;
+  const injectedResults = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [0] },
+    files: ["content.js"],
+  });
+  if (options.isStale?.()) return undefined;
+  const afterInject = await getTopFrameInfo(tabId);
+  if (
+    !afterInject ||
+    options.isStale?.() ||
+    pageUrlKey(afterInject.url) !== expectedPageKey ||
+    afterInject.documentId !== beforeInject.documentId
+  ) {
+    return undefined;
+  }
+  const injectedDocId = injectedResults?.[0]?.documentId;
+  if (injectedDocId && injectedDocId !== afterInject.documentId) return undefined;
+  return await chrome.tabs.sendMessage(tabId, message, { frameId: 0, documentId: afterInject.documentId });
+};
+
+const DEFAULT_REPROBE_INTERVAL_MS = 750;
+
+const probeActiveTabGrabs = async (
+  getBlockedKey?: () => string | undefined,
+  setBlockedKey?: (key: string | undefined) => void,
+): Promise<ReadonlySet<string>> => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.id === undefined || !isHttpUrl(tab.url)) return new Set();
+  const pageKey = pageUrlKey(tab.url);
+  const probeKey = `${tab.id}:${pageKey}`;
+  if (getBlockedKey?.() === probeKey) return new Set();
   const grabs = await readGrabs();
   const matching = matchingSavedAnnotations(grabs, tab.url);
   if (matching.length === 0) return new Set();
-  const response = await sendToTabWithInjection<{ ok?: boolean; ids?: ReadonlyArray<string> }>(tab.id, {
-    type: "probe-grabs",
-    annotations: matching.map(({ id, locator }) => ({ id, locator })),
-  });
-  if (!response?.ok || !Array.isArray(response.ids)) return new Set();
-  const allowed = new Set(matching.map(({ id }) => id));
-  return new Set(response.ids.filter((id): id is string => typeof id === "string" && allowed.has(id)));
+  try {
+    const response = await sendAnnotationToTab<{ ok?: boolean; ids?: ReadonlyArray<string> }>(
+      tab.id,
+      pageKey,
+      {
+        type: "probe-grabs",
+        pageKey,
+        annotations: matching.map(({ id, locator }) => ({ id, locator })),
+      },
+      { injectIfMissing: true },
+    );
+    if (!response?.ok || !Array.isArray(response.ids)) return new Set();
+    const allowed = new Set(matching.map(({ id }) => id));
+    return new Set(response.ids.filter((id): id is string => typeof id === "string" && allowed.has(id)));
+  } catch {
+    setBlockedKey?.(probeKey);
+    return new Set();
+  }
 };
 
-const grabAndTabChanges = Stream.callback<void>(
-  (queue) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        const refresh = () => {
-          Queue.offerUnsafe(queue, undefined);
-        };
-        const updated = (_: number, change: { url?: string; status?: string }, tab: chrome.tabs.Tab) => {
-          if (tab.active && (change.url !== undefined || change.status === "complete")) refresh();
-        };
-        const storageChanged = (changes: Record<string, unknown>, area: string) => {
-          if (area === "local" && Object.keys(changes).some((key) => key.startsWith(prefix))) refresh();
-        };
-        chrome.tabs.onActivated.addListener(refresh);
-        chrome.tabs.onUpdated.addListener(updated);
-        chrome.windows.onFocusChanged.addListener(refresh);
-        chrome.storage.onChanged.addListener(storageChanged);
-        refresh();
-        return () => {
-          chrome.tabs.onActivated.removeListener(refresh);
-          chrome.tabs.onUpdated.removeListener(updated);
-          chrome.windows.onFocusChanged.removeListener(refresh);
-          chrome.storage.onChanged.removeListener(storageChanged);
-        };
-      }),
-      (unsubscribe) => Effect.sync(unsubscribe),
+export const renderedGrabIdsStream = (reprobeIntervalMs = DEFAULT_REPROBE_INTERVAL_MS) => {
+  let blockedProbeKey: string | undefined;
+  const events = Stream.callback<void>(
+    (queue) =>
+      Effect.acquireRelease(
+        Effect.sync(() => {
+          const refresh = (resetBlocked: boolean) => {
+            if (resetBlocked) blockedProbeKey = undefined;
+            Queue.offerUnsafe(queue, undefined);
+          };
+          const onActivated = () => refresh(true);
+          const onFocusChanged = () => refresh(true);
+          const updated = (_: number, change: { url?: string; status?: string }, tab: chrome.tabs.Tab) => {
+            if (tab.active && (change.url !== undefined || change.status === "complete")) refresh(true);
+          };
+          const storageChanged = (changes: Record<string, unknown>, area: string) => {
+            if (area === "local" && Object.keys(changes).some((key) => key.startsWith(prefix))) refresh(true);
+          };
+          const timer = setInterval(() => {
+            if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+            refresh(false);
+          }, reprobeIntervalMs);
+          chrome.tabs.onActivated.addListener(onActivated);
+          chrome.tabs.onUpdated.addListener(updated);
+          chrome.windows.onFocusChanged.addListener(onFocusChanged);
+          chrome.storage.onChanged.addListener(storageChanged);
+          refresh(true);
+          return () => {
+            clearInterval(timer);
+            chrome.tabs.onActivated.removeListener(onActivated);
+            chrome.tabs.onUpdated.removeListener(updated);
+            chrome.windows.onFocusChanged.removeListener(onFocusChanged);
+            chrome.storage.onChanged.removeListener(storageChanged);
+          };
+        }),
+        (unsubscribe) => Effect.sync(unsubscribe),
+      ),
+    { bufferSize: 1, strategy: "sliding" },
+  );
+
+  return events.pipe(
+    Stream.mapEffect(() =>
+      attempt(() =>
+        probeActiveTabGrabs(
+          () => blockedProbeKey,
+          (key) => {
+            blockedProbeKey = key;
+          },
+        ),
+      ).pipe(Effect.orElseSucceed((): ReadonlySet<string> => new Set())),
     ),
-  { bufferSize: 1, strategy: "sliding" },
-);
+    Stream.changesWith(sameIdSet),
+  );
+};
 
 /** The Chrome implementation as a plain object, so the service worker can swap the clipboard. */
 export const chromeCollection: Collection["Service"] = {
@@ -287,12 +377,7 @@ export const chromeCollection: Collection["Service"] = {
     () => chrome.tabs.create({ url: SHORTCUT_URL }),
     "Open chrome://extensions/shortcuts in Chrome to change bindings",
   ).pipe(Effect.asVoid),
-  renderedGrabIds: grabAndTabChanges.pipe(
-    Stream.mapEffect(() =>
-      attempt(probeActiveTabGrabs).pipe(Effect.orElseSucceed((): ReadonlySet<string> => new Set())),
-    ),
-    Stream.changesWith(sameIdSet),
-  ),
+  renderedGrabIds: renderedGrabIdsStream(),
   setShowOutlines: (show) =>
     attempt(
       () =>
@@ -310,15 +395,25 @@ export const chromeCollection: Collection["Service"] = {
       if (!isHttpUrl(tab.url)) {
         throw new Error("Chrome blocks editing on browser and store pages");
       }
-      if (pageUrlKey(tab.url) !== pageUrlKey(grab.page.url)) {
+      const expectedPageKey = pageUrlKey(grab.page.url);
+      if (pageUrlKey(tab.url) !== expectedPageKey) {
         throw new Error("Switch to this grab's page to open it");
       }
-      const response = await sendToTabWithInjection<{ ok?: boolean; message?: string }>(tab.id, {
-        type: "open-grab-editor",
-        annotation: toPageAnnotation(grab),
-      });
-      if (!response?.ok) {
-        throw new Error(response?.message ?? "Could not find this element on the page.");
+      const response = await sendAnnotationToTab<{ ok?: boolean; message?: string }>(
+        tab.id,
+        expectedPageKey,
+        {
+          type: "open-grab-editor",
+          pageKey: expectedPageKey,
+          annotation: toPageAnnotation(grab),
+        },
+        { injectIfMissing: true },
+      );
+      if (response === undefined) {
+        throw new Error("Switch to this grab's page to open it");
+      }
+      if (!response.ok) {
+        throw new Error(response.message ?? "Could not find this element on the page.");
       }
     }, "Couldn't open grab on this page"),
 };

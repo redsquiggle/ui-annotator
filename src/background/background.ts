@@ -6,6 +6,7 @@ import { Collection, copyGrabs } from "../popup/collection.service.ts";
 import { originOf } from "../popup/popup.sites.ts";
 import { SETTINGS_STORAGE_KEY } from "../settings/settings.models.ts";
 import {
+  clearTabSyncGeneration,
   deleteGrab,
   saveGrab,
   syncAllTabAnnotations,
@@ -95,6 +96,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status === "complete" || changeInfo.url !== undefined) {
     void syncTabAnnotations(tabId, changeInfo.url ?? tab.url);
   }
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  clearTabSyncGeneration(tabId);
 });
 
 chrome.storage.onChanged.addListener((changes, areaName) => {

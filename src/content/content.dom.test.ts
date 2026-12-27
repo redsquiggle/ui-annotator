@@ -825,7 +825,14 @@ test("scrollElementIntoView scrolls enclosing same-origin frames outermost-first
   const target = makeTreeNode(innerDoc, "button", innerDoc, { scrolled });
   scrollElementIntoView(target as unknown as Element);
   expect(scrolled.map((entry) => entry.node)).toEqual(["iframe", "frame", "button"]);
-  expect(scrolled.every((entry) => entry.options?.block === "center" && entry.options?.inline === "nearest")).toBe(true);
+  expect(
+    scrolled.every(
+      (entry) =>
+        entry.options?.block === "center" &&
+        entry.options?.inline === "nearest" &&
+        entry.options?.behavior === "instant",
+    ),
+  ).toBe(true);
 
   scrolled.length = 0;
   const detached = makeTreeNode(topDoc, "div", topDoc, { isConnected: false, scrolled });

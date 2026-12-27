@@ -14,6 +14,7 @@ import {
 import {
   readGrabs,
   readSettings,
+  sendAnnotationToTab,
   setWithQuotaCompaction,
   setWithQuotaCompactionUnlocked,
   withStorageLock,
@@ -120,33 +121,48 @@ export const togglePickerOnTab = async (tabId: number) => {
   await chrome.tabs.sendMessage(tabId, { type: "toggle-picker" } satisfies ContentCommand);
 };
 
+const tabSyncGenerations = new Map<number, number>();
+
+const nextTabSyncGeneration = (tabId: number) => {
+  const next = (tabSyncGenerations.get(tabId) ?? 0) + 1;
+  tabSyncGenerations.set(tabId, next);
+  return next;
+};
+
+const isCurrentTabSync = (tabId: number, generation: number) =>
+  tabSyncGenerations.get(tabId) === generation;
+
+export const clearTabSyncGeneration = (tabId: number) => {
+  tabSyncGenerations.delete(tabId);
+};
+
 export const syncTabAnnotations = async (
   tabId: number,
   url: string | undefined,
   grabs?: ReadonlyArray<Grab>,
   showOutlines?: boolean,
 ): Promise<void> => {
+  const generation = nextTabSyncGeneration(tabId);
   if (!isHttpUrl(url)) return;
+  const expectedPageKey = pageUrlKey(url);
   const [resolvedGrabs, resolvedShowOutlines] = await Promise.all([
     grabs !== undefined ? Promise.resolve(grabs) : readGrabs(),
     showOutlines !== undefined ? Promise.resolve(showOutlines) : readSettings().then((settings) => settings.showOutlines),
   ]);
+  if (!isCurrentTabSync(tabId, generation)) return;
   const annotations = resolvedShowOutlines ? annotationsForUrl(resolvedGrabs, url) : [];
-  const message: ContentCommand = {
+  const message: Exclude<ContentCommand, { readonly type: "toggle-picker" }> = {
     type: "sync-annotations",
+    pageKey: expectedPageKey,
     showOutlines: resolvedShowOutlines,
     annotations,
   };
   const shouldInject = resolvedShowOutlines && annotations.length > 0;
   try {
-    await chrome.tabs.sendMessage(tabId, message);
-    return;
-  } catch {
-    if (!shouldInject) return;
-  }
-  try {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
-    await chrome.tabs.sendMessage(tabId, message);
+    await sendAnnotationToTab(tabId, expectedPageKey, message, {
+      injectIfMissing: shouldInject,
+      isStale: () => !isCurrentTabSync(tabId, generation),
+    });
   } catch {
     // Tab navigated away, closed, or restricts scripting.
   }

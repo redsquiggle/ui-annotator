@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { Effect, Stream } from "effect";
 
 import type { Grab } from "../grab/grab.models.ts";
-import { grabStorageKey } from "../grab/grab.models.ts";
+import { grabStorageKey, pageUrlKey } from "../grab/grab.models.ts";
 import {
   DEFAULT_SETTINGS,
   type Settings,
   SETTINGS_STORAGE_KEY,
   SHORTCUT_URL,
 } from "../settings/settings.models.ts";
-import { chromeCollection, readGrabs, setWithQuotaCompaction } from "./collection.chrome.layer.ts";
+import { chromeCollection, readGrabs, renderedGrabIdsStream, setWithQuotaCompaction } from "./collection.chrome.layer.ts";
 
 const QUOTA_BYTES = 10_485_760;
 const utf8 = new TextEncoder();
@@ -734,19 +734,22 @@ test("renderedGrabIds skips restricted or unmatched tabs, probes matching saved 
         onActivated,
         onUpdated,
         query: async () => [activeTab],
-        sendMessage: async (tabId: number, message: unknown) => {
-          calls.push({ kind: "sendMessage", tabId, message });
+        sendMessage: async (tabId: number, message: unknown, options?: unknown) => {
+          calls.push({ kind: "sendMessage", tabId, message, options });
           if (!injected) throw new Error("Receiving end does not exist.");
           return { ok: true, ids: [matchingA.id, "unexpected-id"] };
         },
       },
       windows: { onFocusChanged },
       scripting: {
-        executeScript: async (injection: unknown) => {
+        executeScript: async (injection: { target: { tabId: number; frameIds?: Array<number> }; files?: Array<string>; func?: () => unknown }) => {
+          if (injection.func) {
+            return [{ frameId: 0, documentId: `doc-${injection.target.tabId}`, result: activeTab.url }];
+          }
           calls.push({ kind: "executeScript", injection });
           if (injectShouldFail) throw new Error("Cannot access contents of url");
           injected = true;
-          return [];
+          return [{ frameId: 0, documentId: `doc-${injection.target.tabId}` }];
         },
       },
     },
@@ -775,30 +778,35 @@ test("renderedGrabIds skips restricted or unmatched tabs, probes matching saved 
               activeTab = { id: 3, url: "https://example.test/checkout" };
               onUpdated.emit(3, { url: activeTab.url }, { active: true });
             } else if (seq.length === 2) {
-              // Injects once and probes only the matching saved grabs.
+              // Injects once into top frame and probes only the matching saved grabs with documentId + pageKey.
+              const checkoutKey = pageUrlKey("https://example.test/checkout");
               expect(calls).toEqual([
                 {
                   kind: "sendMessage",
                   tabId: 3,
                   message: {
                     type: "probe-grabs",
+                    pageKey: checkoutKey,
                     annotations: [
                       { id: matchingA.id, locator: matchingA.locator },
                       { id: matchingB.id, locator: matchingB.locator },
                     ],
                   },
+                  options: { frameId: 0, documentId: "doc-3" },
                 },
-                { kind: "executeScript", injection: { target: { tabId: 3 }, files: ["content.js"] } },
+                { kind: "executeScript", injection: { target: { tabId: 3, frameIds: [0] }, files: ["content.js"] } },
                 {
                   kind: "sendMessage",
                   tabId: 3,
                   message: {
                     type: "probe-grabs",
+                    pageKey: checkoutKey,
                     annotations: [
                       { id: matchingA.id, locator: matchingA.locator },
                       { id: matchingB.id, locator: matchingB.locator },
                     ],
                   },
+                  options: { frameId: 0, documentId: "doc-3" },
                 },
               ]);
 
@@ -825,11 +833,87 @@ test("renderedGrabIds skips restricted or unmatched tabs, probes matching saved 
   }
 });
 
+test("renderedGrabIds updates on DOM-only show/hide transitions without tab, focus, or storage events even with outlines off", async () => {
+  const makeEvent = <Args extends unknown[]>() => {
+    const listeners = new Set<(...args: Args) => void>();
+    return {
+      addListener: (listener: (...args: Args) => void) => listeners.add(listener),
+      removeListener: (listener: (...args: Args) => void) => listeners.delete(listener),
+      listeners,
+    };
+  };
+
+  const onActivated = makeEvent<[]>();
+  const onUpdated = makeEvent<[]>();
+  const onFocusChanged = makeEvent<[]>();
+  const onStorageChanged = makeEvent<[]>();
+  const grab = makeGrab("dyn-1", { page: { title: "Checkout", url: "https://example.test/checkout" } });
+  const storage: Record<string, unknown> = {
+    [grabStorageKey(grab.id)]: grab,
+    [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: false },
+  };
+  let renderedIds: Array<string> = [grab.id];
+  const phases = [
+    [grab.id], // initial: visible
+    [], // DOM hides/unmounts without any tab/focus/storage event
+    [grab.id], // DOM reveals/mounts without any tab/focus/storage event
+  ];
+  let probeCount = 0;
+
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      storage: {
+        onChanged: onStorageChanged,
+        local: { get: async () => structuredClone(storage) },
+      },
+      tabs: {
+        onActivated,
+        onUpdated,
+        query: async () => [{ id: 5, url: "https://example.test/checkout" }],
+        sendMessage: async () => {
+          renderedIds = phases[Math.min(probeCount, phases.length - 1)]!;
+          probeCount += 1;
+          return { ok: true, ids: renderedIds };
+        },
+      },
+      windows: { onFocusChanged },
+      scripting: {
+        executeScript: async ({ func }: { func?: () => unknown }) =>
+          func ? [{ frameId: 0, documentId: "doc-5", result: "https://example.test/checkout" }] : [],
+      },
+    },
+  });
+
+  try {
+    const seen: Array<Array<string>> = [];
+    await Effect.runPromise(
+      renderedGrabIdsStream(25).pipe(
+        Stream.take(3),
+        Stream.runForEach((ids) => Effect.sync(() => seen.push([...ids]))),
+        Effect.timeout("2 seconds"),
+      ),
+    );
+    expect(seen).toEqual([[grab.id], [], [grab.id]]);
+    expect(onActivated.listeners.size).toBe(0);
+    expect(onUpdated.listeners.size).toBe(0);
+    expect(onFocusChanged.listeners.size).toBe(0);
+    expect(onStorageChanged.listeners.size).toBe(0);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "chrome", previous);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
+});
+
 test("openGrabOnPage injects when needed, fails cleanly on missing element without re-injecting, and rejects restricted or mismatched tabs", async () => {
   const grab = makeGrab("g1", { page: { title: "Checkout", url: "https://example.test/checkout#hash" } });
+  const expectedKey = pageUrlKey(grab.page.url);
   let activeTab: { id?: number; url?: string } = { id: 10, url: "chrome://extensions" };
+  let liveFrame = { documentId: "doc-10", url: "https://example.test/checkout" };
   let injected = false;
   let reply: { ok?: boolean; message?: string } = { ok: true };
+  let navigateAfterInitialSend = false;
   const calls: Array<unknown> = [];
 
   const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
@@ -838,17 +922,25 @@ test("openGrabOnPage injects when needed, fails cleanly on missing element witho
     value: {
       tabs: {
         query: async () => [activeTab],
-        sendMessage: async (tabId: number, message: unknown) => {
-          calls.push({ kind: "sendMessage", tabId, message });
-          if (!injected) throw new Error("Receiving end does not exist.");
+        sendMessage: async (tabId: number, message: unknown, options?: unknown) => {
+          calls.push({ kind: "sendMessage", tabId, message, options });
+          if (!injected) {
+            if (navigateAfterInitialSend) {
+              liveFrame = { documentId: "doc-other", url: "https://evil.test/steal" };
+            }
+            throw new Error("Receiving end does not exist.");
+          }
           return reply;
         },
       },
       scripting: {
-        executeScript: async (injection: unknown) => {
+        executeScript: async (injection: { target: { tabId: number; frameIds?: Array<number> }; files?: Array<string>; func?: () => unknown }) => {
+          if (injection.func) {
+            return [{ frameId: 0, documentId: liveFrame.documentId, result: liveFrame.url }];
+          }
           calls.push({ kind: "executeScript", injection });
           injected = true;
-          return [];
+          return [{ frameId: 0, documentId: liveFrame.documentId }];
         },
       },
     },
@@ -872,21 +964,38 @@ test("openGrabOnPage injects when needed, fails cleanly on missing element witho
         tabId: 10,
         message: {
           type: "open-grab-editor",
+          pageKey: expectedKey,
           annotation: { id: grab.id, note: grab.note, locator: grab.locator },
         },
+        options: { frameId: 0, documentId: "doc-10" },
       },
-      { kind: "executeScript", injection: { target: { tabId: 10 }, files: ["content.js"] } },
+      { kind: "executeScript", injection: { target: { tabId: 10, frameIds: [0] }, files: ["content.js"] } },
       {
         kind: "sendMessage",
         tabId: 10,
         message: {
           type: "open-grab-editor",
+          pageKey: expectedKey,
           annotation: { id: grab.id, note: grab.note, locator: grab.locator },
         },
+        options: { frameId: 0, documentId: "doc-10" },
       },
     ]);
 
+    // Navigation between failed initial send and retry aborts without injecting or delivering to page B.
     calls.length = 0;
+    injected = false;
+    navigateAfterInitialSend = true;
+    liveFrame = { documentId: "doc-10", url: "https://example.test/checkout" };
+    const navErr = await Effect.runPromise(chromeCollection.openGrabOnPage(grab).pipe(Effect.flip));
+    expect(navErr.message).toContain("Switch to this grab's page");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ kind: "sendMessage", tabId: 10, options: { frameId: 0, documentId: "doc-10" } });
+
+    calls.length = 0;
+    injected = true;
+    navigateAfterInitialSend = false;
+    liveFrame = { documentId: "doc-10", url: "https://example.test/checkout" };
     reply = { ok: false, message: "Could not find this element on the page." };
     const missingErr = await Effect.runPromise(chromeCollection.openGrabOnPage(grab).pipe(Effect.flip));
     expect(missingErr.message).toContain("Could not find this element on the page.");

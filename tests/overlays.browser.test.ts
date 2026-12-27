@@ -110,10 +110,28 @@ const injectContentScript = async (page: Page) => {
 
 const dispatchCommand = async <T = { ok: boolean; message?: string; ids?: Array<string> }>(
   page: Page,
-  command: unknown,
+  command: Record<string, unknown>,
 ): Promise<T> => {
   const result = await page.evaluate(
-    (cmd) => (window as unknown as { __dispatchContentCommand: (c: unknown) => Promise<unknown> }).__dispatchContentCommand(cmd),
+    (cmd) => {
+      const payload = { ...cmd };
+      if (
+        (payload.type === "sync-annotations" ||
+          payload.type === "probe-grabs" ||
+          payload.type === "open-grab-editor") &&
+        !("pageKey" in payload)
+      ) {
+        const parsed = URL.parse(location.href);
+        payload.pageKey = parsed
+          ? parsed.origin === "null"
+            ? `${parsed.protocol}//${parsed.pathname}${parsed.search}`
+            : `${parsed.origin}${parsed.pathname}${parsed.search}`
+          : location.href;
+      }
+      return (window as unknown as { __dispatchContentCommand: (c: unknown) => Promise<unknown> }).__dispatchContentCommand(
+        payload,
+      );
+    },
     command,
   );
   await page.waitForTimeout(60);
@@ -1455,6 +1473,258 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
 
         expect(result.ok).toBe(true);
         expect(result.ids).toEqual(["visible", "offscreen", "frame-visible"]);
+      },
+    );
+  });
+
+  test("rejects sync-annotations, probe-grabs, and open-grab-editor when pageKey mismatches location.href", async () => {
+    await withPage(
+      "/page-key-check",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;">
+          <button id="secret">Secret Page Button</button>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const wrongKey = "https://other.test/different";
+        const annotation = {
+          id: "wrong-1",
+          note: "Private note from another page",
+          locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+        };
+
+        const syncRes = await dispatchCommand(page, {
+          type: "sync-annotations",
+          pageKey: wrongKey,
+          showOutlines: true,
+          annotations: [annotation],
+        });
+        expect(syncRes.ok).toBe(false);
+        expect((await getOverlayState(page))?.outlines).toHaveLength(0);
+
+        const probeRes = await dispatchCommand(page, {
+          type: "probe-grabs",
+          pageKey: wrongKey,
+          annotations: [{ id: annotation.id, locator: annotation.locator }],
+        });
+        expect(probeRes.ok).toBe(false);
+
+        const openRes = await dispatchCommand(page, {
+          type: "open-grab-editor",
+          pageKey: wrongKey,
+          annotation,
+        });
+        expect(openRes.ok).toBe(false);
+        expect((await getOverlayState(page))?.hasForm).toBe(false);
+      },
+    );
+  });
+
+  test("open-grab-editor succeeds on first call with CSS scroll-behavior: smooth", async () => {
+    await withPage(
+      "/smooth-scroll-editor",
+      `<!doctype html>
+      <html style="scroll-behavior: smooth;">
+        <body style="margin:0;padding:20px;">
+          <div style="height:1400px;"></div>
+          <div id="scroller" style="height:160px;overflow-y:auto;scroll-behavior:smooth;border:1px solid #ccc;">
+            <div style="height:900px;"></div>
+            <button id="smooth-target" style="padding:10px 14px;">Smooth Target</button>
+            <div style="height:200px;"></div>
+          </div>
+          <div style="height:400px;"></div>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const result = await dispatchCommand(page, {
+          type: "open-grab-editor",
+          annotation: {
+            id: "smooth-1",
+            note: "Instant scroll",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/div[2]/button[1]" }],
+          },
+        });
+        expect(result.ok).toBe(true);
+        const state = await getOverlayState(page);
+        expect(state?.hasForm).toBe(true);
+        expect(state?.formText).toContain("button#smooth-target");
+        expect(state?.textareaValue).toBe("Instant scroll");
+      },
+    );
+  });
+
+  test("outlines disappear and reappear when visibility: hidden toggles inside open and closed shadow roots", async () => {
+    await withPage(
+      "/shadow-visibility",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;display:flex;gap:40px;">
+          <div id="open-host"></div>
+          <div id="closed-host"></div>
+          <script>
+            const openRoot = document.getElementById("open-host").attachShadow({ mode: "open" });
+            openRoot.innerHTML = '<button id="open-btn" style="padding:12px 18px;">Open Shadow</button>';
+            const closedRoot = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+            closedRoot.innerHTML = '<button id="closed-btn" style="padding:12px 18px;">Closed Shadow</button>';
+            window.__setOpenVis = (v) => { openRoot.getElementById("open-btn").style.visibility = v; };
+            window.__setClosedVis = (v) => { closedRoot.getElementById("closed-btn").style.visibility = v; };
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotations = [
+          {
+            id: "open-1",
+            note: "Open note",
+            locator: [
+              { root: "document", xpath: "/html[1]/body[1]/div[1]" },
+              { root: "shadow-root", xpath: "/button[1]" },
+            ],
+          },
+          {
+            id: "closed-1",
+            note: "Closed note",
+            locator: [
+              { root: "document", xpath: "/html[1]/body[1]/div[2]" },
+              { root: "shadow-root", xpath: "/button[1]" },
+            ],
+          },
+        ];
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations });
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id).sort()).toEqual(["closed-1", "open-1"]);
+
+        // Toggle visibility:hidden inside open shadow root only (no light-DOM mutation, resize, or scroll).
+        await page.evaluate(() => (window as unknown as { __setOpenVis: (v: string) => void }).__setOpenVis("hidden"));
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["closed-1"]);
+
+        // Toggle visibility:hidden inside closed shadow root only.
+        await page.evaluate(() => (window as unknown as { __setClosedVis: (v: string) => void }).__setClosedVis("hidden"));
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines).toHaveLength(0);
+
+        // Restore both -> observers remained attached so both outlines reappear.
+        await page.evaluate(() => {
+          (window as unknown as { __setOpenVis: (v: string) => void }).__setOpenVis("visible");
+          (window as unknown as { __setClosedVis: (v: string) => void }).__setClosedVis("visible");
+        });
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id).sort()).toEqual(["closed-1", "open-1"]);
+      },
+    );
+  });
+
+  test("outline edit button inside an open native modal <dialog> is clickable and restores when dialog closes", async () => {
+    await withPage(
+      "/modal-outline-click",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;">
+          <button id="bg-btn" style="padding:10px 14px;">Background</button>
+          <dialog id="modal" style="padding:40px;">
+            <button id="modal-btn" style="padding:12px 18px;">Inside Modal</button>
+          </dialog>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotations = [
+          {
+            id: "bg-1",
+            note: "Background note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+          },
+          {
+            id: "modal-1",
+            note: "Modal note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/dialog[1]/button[1]" }],
+          },
+        ];
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations });
+        // While the dialog is closed, only the background button is rendered.
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["bg-1"]);
+
+        await page.evaluate(() => (document.getElementById("modal") as HTMLDialogElement).showModal());
+        await page.waitForTimeout(80);
+
+        // Only modal outline shows and host is mounted inside the active modal so it is not inert.
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["modal-1"]);
+        expect(await page.evaluate(() => document.getElementById("modal")!.contains(document.querySelector("ui-annotator")))).toBe(true);
+
+        const box = await getShadowBox(page, "[data-annotation-edit='modal-1']");
+        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+        await page.waitForTimeout(80);
+
+        const editState = await getOverlayState(page);
+        expect(editState?.hasForm).toBe(true);
+        expect(editState?.hasModalDialog).toBe(true);
+        expect(editState?.textareaValue).toBe("Modal note");
+
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["modal-1"]);
+
+        // Closing the page modal restores <ui-annotator> to documentElement and shows the background outline again.
+        await page.evaluate(() => (document.getElementById("modal") as HTMLDialogElement).close());
+        await page.waitForTimeout(80);
+        expect(await page.evaluate(() => document.querySelector("ui-annotator")?.parentElement === document.documentElement)).toBe(true);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["bg-1"]);
+      },
+    );
+  });
+
+  test("duplicate grabs on the same element offset colliding edit buttons so both are clickable", async () => {
+    await withPage(
+      "/overlapping-outline-buttons",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:80px;">
+          <button id="dup-btn" style="padding:12px 18px;width:160px;">Shared Target</button>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotations = [
+          {
+            id: "dup-1",
+            note: "First note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+          },
+          {
+            id: "dup-2",
+            note: "Second note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+          },
+        ];
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations });
+
+        const state = await getOverlayState(page);
+        expect(state?.editButtons).toHaveLength(2);
+        const [first, second] = state!.editButtons;
+        const overlaps =
+          first!.x < second!.right &&
+          first!.right > second!.x &&
+          first!.y < second!.bottom &&
+          first!.bottom > second!.y;
+        expect(overlaps).toBe(false);
+
+        // Real pointer click opens first grab.
+        const box1 = await getShadowBox(page, "[data-annotation-edit='dup-1']");
+        await page.mouse.click(box1.x + box1.width / 2, box1.y + box1.height / 2);
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.textareaValue).toBe("First note");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+
+        // Real pointer click opens second grab.
+        const box2 = await getShadowBox(page, "[data-annotation-edit='dup-2']");
+        await page.mouse.click(box2.x + box2.width / 2, box2.y + box2.height / 2);
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.textareaValue).toBe("Second note");
       },
     );
   });
