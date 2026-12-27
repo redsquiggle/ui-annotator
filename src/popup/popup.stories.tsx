@@ -105,6 +105,7 @@ export const Edited: Story = {
       wrapperTemplate: "Review ({{count}})\n\n{{grabs}}",
       itemTemplate: "{{page.title}} → {{text}}\n{{note}}",
       archiveOnCopy: false,
+      showOutlines: true,
     },
   },
   play: async ({ canvas, userEvent }) => {
@@ -206,6 +207,7 @@ export const ResetTemplates: Story = {
       wrapperTemplate: "Custom ({{count}})\n{{grabs}}",
       itemTemplate: "- {{text}}",
       archiveOnCopy: false,
+      showOutlines: true,
     },
   },
   play: async ({ canvas, userEvent }) => {

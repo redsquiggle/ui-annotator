@@ -41,6 +41,7 @@ test("copyGrabs respects custom templates and archiveOnCopy: false", async () =>
       wrapperTemplate: "Review ({{count}}):\n{{grabs}}",
       itemTemplate: "- {{text}} ({{note}})",
       archiveOnCopy: false,
+      showOutlines: true,
     },
   });
   const captureLayer = Layer.effect(Collection)(
@@ -82,6 +83,7 @@ test("copyGrabs with archiveOnCopy: true writes custom prompt and ignores archiv
       wrapperTemplate: "Batch {{count}}:\n{{grabs}}",
       itemTemplate: "* {{index}}: {{note}}{{^note}}(none){{/note}}",
       archiveOnCopy: true,
+      showOutlines: true,
     },
   });
   const failingArchiveLayer = Layer.effect(Collection)(
@@ -120,6 +122,7 @@ test("workerCollection-style clipboard override respects updated settings", asyn
     wrapperTemplate: "Worker ({{count}}):\n{{grabs}}",
     itemTemplate: "{{tag}} -> {{note}}",
     archiveOnCopy: false,
+    showOutlines: true,
   };
 
   const baseLayer = collectionStubLayer();

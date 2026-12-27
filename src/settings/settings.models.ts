@@ -38,6 +38,7 @@ export const Settings = Schema.Struct({
   wrapperTemplate: Schema.String,
   itemTemplate: Schema.String,
   archiveOnCopy: Schema.Boolean,
+  showOutlines: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 });
 export type Settings = typeof Settings.Type;
 
@@ -45,6 +46,7 @@ export const DEFAULT_SETTINGS: Settings = {
   wrapperTemplate: DEFAULT_WRAPPER_TEMPLATE,
   itemTemplate: DEFAULT_ITEM_TEMPLATE,
   archiveOnCopy: true,
+  showOutlines: true,
 };
 
 export type ShortcutCommand = {

@@ -518,6 +518,7 @@ test("saveSettings locks, persists settings:v1 with quota compaction, preserves 
     wrapperTemplate: "Review ({{count}}):\n{{grabs}}",
     itemTemplate: "- {{text}} ({{note}})",
     archiveOnCopy: false,
+    showOutlines: false,
   };
 
   const initialNonImageBytes = storageBytes({
@@ -569,6 +570,7 @@ test("saveSettings fails with CollectionError on invalid Mustache syntax without
     wrapperTemplate: "Keep:\n{{grabs}}",
     itemTemplate: "- {{text}}",
     archiveOnCopy: false,
+    showOutlines: true,
   };
 
   await withChromeStorage({ [SETTINGS_STORAGE_KEY]: existing }, async (mock) => {

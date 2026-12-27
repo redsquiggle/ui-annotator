@@ -61,6 +61,7 @@ test("settings sync clears confirmed template pending state so external archiveO
     wrapperTemplate: "Custom ({{count}})\n{{grabs}}",
     itemTemplate: "- {{note}}",
     archiveOnCopy: true,
+    showOutlines: true,
   });
 
   // Panel A's save is confirmed by storage echo.
@@ -81,6 +82,7 @@ test("settings sync clears confirmed template pending state so external archiveO
     wrapperTemplate: DEFAULT_WRAPPER_TEMPLATE,
     itemTemplate: DEFAULT_ITEM_TEMPLATE,
     archiveOnCopy: false,
+    showOutlines: true,
   });
 });
 
@@ -89,6 +91,7 @@ test("settings sync preserves invalid and newer unsaved template drafts across e
     wrapperTemplate: "Wrap:\n{{grabs}}",
     itemTemplate: "- {{text}}",
     archiveOnCopy: true,
+    showOutlines: true,
   };
   let state = reconcileLoadedSettings(initialSettingsSyncState, initial);
 
@@ -106,7 +109,7 @@ test("settings sync preserves invalid and newer unsaved template drafts across e
   // Valid edit T1 followed immediately by invalid draft; delayed echo of T1 must not overwrite draft.
   const t1 = { wrapperTemplate: "T1:\n{{grabs}}", itemTemplate: "* {{note}}" };
   const editT1 = applyTemplateEdit(state, externalOff, t1);
-  expect(editT1.save).toEqual({ ...t1, archiveOnCopy: false });
+  expect(editT1.save).toEqual({ ...t1, archiveOnCopy: false, showOutlines: true });
 
   const invalidAfterT1 = { wrapperTemplate: t1.wrapperTemplate, itemTemplate: "{{#react}}" };
   const editInvalid = applyTemplateEdit(editT1.state, externalOff, invalidAfterT1);
@@ -157,6 +160,7 @@ test("rejected archive toggle rolls back so external updates and template-only r
     wrapperTemplate: "External ({{count}})\n{{grabs}}",
     itemTemplate: "- {{text}}",
     archiveOnCopy: false,
+    showOutlines: true,
   };
   state = reconcileLoadedSettings(state, loaded);
   expect(state.archiveOnCopy).toBe(false);
@@ -168,6 +172,7 @@ test("rejected archive toggle rolls back so external updates and template-only r
     wrapperTemplate: DEFAULT_WRAPPER_TEMPLATE,
     itemTemplate: DEFAULT_ITEM_TEMPLATE,
     archiveOnCopy: false,
+    showOutlines: true,
   });
 });
 
@@ -221,6 +226,7 @@ test("rejected template edit clears pendingTemplates so external template update
     wrapperTemplate: "External ({{count}})\n{{grabs}}",
     itemTemplate: "→ {{text}}",
     archiveOnCopy: false,
+    showOutlines: true,
   };
   state = reconcileLoadedSettings(state, loaded);
   expect(state.lastValid).toEqual(loaded);
@@ -230,6 +236,7 @@ test("rejected template edit clears pendingTemplates so external template update
     wrapperTemplate: loaded.wrapperTemplate,
     itemTemplate: loaded.itemTemplate,
     archiveOnCopy: true,
+    showOutlines: true,
   });
 });
 
@@ -265,4 +272,40 @@ test("older failed write does not clear pending state for a newer overlapping wr
   expect(unhydratedSettled.pendingArchiveOnCopy).toBeUndefined();
   expect(unhydratedSettled.archiveOnCopy).toBe(DEFAULT_SETTINGS.archiveOnCopy);
   expect(unhydratedSettled.lastValid.archiveOnCopy).toBe(DEFAULT_SETTINGS.archiveOnCopy);
+});
+
+test("settings sync preserves showOutlines across edits, resets, archive toggles, reconciliation, and rollbacks", () => {
+  const initial: Settings = { ...DEFAULT_SETTINGS, showOutlines: false };
+  let state = reconcileLoadedSettings(initialSettingsSyncState, initial);
+  expect(state.lastValid.showOutlines).toBe(false);
+
+  const edited = applyTemplateEdit(state, initial, {
+    wrapperTemplate: "Custom ({{count}})\n{{grabs}}",
+    itemTemplate: "- {{note}}",
+  });
+  expect(edited.save?.showOutlines).toBe(false);
+  expect(edited.state.lastValid.showOutlines).toBe(false);
+
+  // External showOutlines update reconciles even while a template edit is pending.
+  const externalOutlinesOn: Settings = { ...initial, showOutlines: true };
+  state = reconcileLoadedSettings(edited.state, externalOutlinesOn);
+  expect(state.pendingTemplates).toBeDefined();
+  expect(state.lastValid.showOutlines).toBe(true);
+
+  // Failed template rollback preserves state.lastValid.showOutlines.
+  state = settleSaveFailure(state, initial, edited.token!);
+  expect(state.lastValid.showOutlines).toBe(true);
+  expect(state.lastValid.wrapperTemplate).toBe(initial.wrapperTemplate);
+
+  // Re-load showOutlines: false, then reset templates and toggle archiveOnCopy.
+  state = reconcileLoadedSettings(state, initial);
+  const reset = applyTemplateReset(state, initial);
+  expect(reset.save.showOutlines).toBe(false);
+
+  const toggled = applyArchiveToggle(reset.state, initial);
+  expect(toggled.save.showOutlines).toBe(false);
+
+  const rolledBack = settleSaveFailure(toggled.state, initial, toggled.token);
+  expect(rolledBack.lastValid.showOutlines).toBe(false);
+  expect(rolledBack.archiveOnCopy).toBe(initial.archiveOnCopy);
 });

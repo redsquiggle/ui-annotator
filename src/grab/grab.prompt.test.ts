@@ -89,6 +89,7 @@ test("renders custom templates and falls back to defaults on invalid syntax", ()
     wrapperTemplate: "{{count}} grabs:\n{{grabs}}",
     itemTemplate: "{{index}}: <{{tag}}> {{classes}} ({{label}})",
     archiveOnCopy: false,
+    showOutlines: true,
   });
   expect(custom).toBe("2 grabs:\n1: <button> btn btn-primary ()\n\n2: <span>  (Close)");
 
@@ -96,6 +97,7 @@ test("renders custom templates and falls back to defaults on invalid syntax", ()
     wrapperTemplate: "{{#grabs}}",
     itemTemplate: "{{#note}}",
     archiveOnCopy: true,
+    showOutlines: true,
   });
   expect(fallback).toBe(baselineGrabPrompt([button!, icon!]));
 });
