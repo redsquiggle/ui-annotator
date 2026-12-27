@@ -429,3 +429,95 @@ test("syncTabAnnotations aborts retry when URL or document changes or a newer sy
     },
   );
 });
+
+test("syncAllTabAnnotations skips a stale batch tab when a direct navigation sync started while reads were paused", async () => {
+  const routeA = "https://example.test/route-a";
+  const routeB = "https://example.test/route-b";
+  const grabA = makeGrab("ga", { page: { title: "A", url: routeA } });
+  const grabB = makeGrab("gb", { page: { title: "B", url: routeB } });
+
+  let releaseBatchRead!: () => void;
+  const batchReadPaused = new Promise<void>((resolve) => {
+    releaseBatchRead = resolve;
+  });
+  let signalBatchReadStarted!: () => void;
+  const batchReadStarted = new Promise<void>((resolve) => {
+    signalBatchReadStarted = resolve;
+  });
+
+  let releaseNavSend!: () => void;
+  const navSendPaused = new Promise<void>((resolve) => {
+    releaseNavSend = resolve;
+  });
+  let signalNavSendStarted!: () => void;
+  const navSendStarted = new Promise<void>((resolve) => {
+    signalNavSendStarted = resolve;
+  });
+
+  let pausedBatchRead = false;
+  let pausedNavProbe = false;
+  let currentUrl = routeA;
+  const tabs = [{ id: 30, url: routeA }];
+
+  await withMockChrome(
+    {
+      [grabStorageKey("ga")]: grabA,
+      [grabStorageKey("gb")]: grabB,
+      [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: true },
+    },
+    {
+      tabs,
+      injectedTabIds: new Set([30]),
+      frameInfo: (tabId) => ({ documentId: `doc-${tabId}`, url: currentUrl }),
+      onReadStorage: async (keys) => {
+        if (!pausedBatchRead && keys === null) {
+          pausedBatchRead = true;
+          signalBatchReadStarted();
+          await batchReadPaused;
+        }
+      },
+    },
+    async (_data, calls) => {
+      const originalExecuteScript = chrome.scripting.executeScript;
+      chrome.scripting.executeScript = (async (injection: Parameters<typeof chrome.scripting.executeScript>[0]) => {
+        if (!pausedNavProbe && injection.func && currentUrl === routeB) {
+          pausedNavProbe = true;
+          signalNavSendStarted();
+          await navSendPaused;
+        }
+        return originalExecuteScript(injection);
+      }) as typeof chrome.scripting.executeScript;
+
+      const batch = syncAllTabAnnotations();
+      await batchReadStarted;
+
+      // Simulate same-document pushState from A to B while the batch awaits storage reads.
+      currentUrl = routeB;
+      tabs[0]!.url = routeB;
+      const nav = syncTabAnnotations(30, routeB);
+      await navSendStarted;
+
+      // Release the older batch BEFORE the newer navigation sync finishes.
+      releaseBatchRead();
+      await batch;
+      expect(calls.messages).toHaveLength(0);
+
+      // Now finish route B's sync: it must not have been superseded by the older batch.
+      releaseNavSend();
+      await nav;
+      expect(calls.messages).toEqual([
+        {
+          tabId: 30,
+          message: {
+            type: "sync-annotations",
+            pageKey: pageUrlKey(routeB),
+            showOutlines: true,
+            annotations: [{ id: "gb", note: "Note gb", locator: grabB.locator }],
+          },
+          options: { frameId: 0, documentId: "doc-30" },
+        },
+      ]);
+      clearTabSyncGeneration(30);
+    },
+  );
+});

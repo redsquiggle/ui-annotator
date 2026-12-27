@@ -121,12 +121,12 @@ export const togglePickerOnTab = async (tabId: number) => {
   await chrome.tabs.sendMessage(tabId, { type: "toggle-picker" } satisfies ContentCommand);
 };
 
+let syncOrderCounter = 0;
 const tabSyncGenerations = new Map<number, number>();
 
-const nextTabSyncGeneration = (tabId: number) => {
-  const next = (tabSyncGenerations.get(tabId) ?? 0) + 1;
-  tabSyncGenerations.set(tabId, next);
-  return next;
+const nextSyncOrderToken = () => {
+  syncOrderCounter += 1;
+  return syncOrderCounter;
 };
 
 const isCurrentTabSync = (tabId: number, generation: number) =>
@@ -136,13 +136,13 @@ export const clearTabSyncGeneration = (tabId: number) => {
   tabSyncGenerations.delete(tabId);
 };
 
-export const syncTabAnnotations = async (
+const runTabAnnotationSync = async (
   tabId: number,
   url: string | undefined,
+  generation: number,
   grabs?: ReadonlyArray<Grab>,
   showOutlines?: boolean,
 ): Promise<void> => {
-  const generation = nextTabSyncGeneration(tabId);
   if (!isHttpUrl(url)) return;
   const expectedPageKey = pageUrlKey(url);
   const [resolvedGrabs, resolvedShowOutlines] = await Promise.all([
@@ -168,6 +168,17 @@ export const syncTabAnnotations = async (
   }
 };
 
+export const syncTabAnnotations = async (
+  tabId: number,
+  url: string | undefined,
+  grabs?: ReadonlyArray<Grab>,
+  showOutlines?: boolean,
+): Promise<void> => {
+  const generation = nextSyncOrderToken();
+  tabSyncGenerations.set(tabId, generation);
+  await runTabAnnotationSync(tabId, url, generation, grabs, showOutlines);
+};
+
 let syncRunning = false;
 let syncPending = false;
 
@@ -180,15 +191,20 @@ export const syncAllTabAnnotations = async (): Promise<void> => {
   try {
     do {
       syncPending = false;
+      const batchToken = nextSyncOrderToken();
       const [grabs, settings, tabs] = await Promise.all([
         readGrabs(),
         readSettings(),
         chrome.tabs.query({}),
       ]);
       await Promise.all(
-        tabs.flatMap((tab) =>
-          tab.id !== undefined ? [syncTabAnnotations(tab.id, tab.url, grabs, settings.showOutlines)] : [],
-        ),
+        tabs.flatMap((tab) => {
+          if (tab.id === undefined) return [];
+          const latest = tabSyncGenerations.get(tab.id) ?? 0;
+          if (latest >= batchToken) return [];
+          tabSyncGenerations.set(tab.id, batchToken);
+          return [runTabAnnotationSync(tab.id, tab.url, batchToken, grabs, settings.showOutlines)];
+        }),
       );
     } while (syncPending);
   } finally {
