@@ -93,30 +93,6 @@ const isOpenAutoPopover = (element: Element, skip: Element): element is HTMLElem
   (element as HTMLElement).popover === "auto" &&
   element.matches(":popover-open");
 
-const lastMatchInTree = <T extends Element>(
-  root: Document | ShadowRoot,
-  selector: string,
-  match: (element: Element) => element is T,
-  skip: Element,
-): T | null => {
-  let found: T | null = null;
-  for (const element of root.querySelectorAll(selector)) {
-    if (match(element) && element !== skip) found = element;
-  }
-  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
-  if (!doc?.createTreeWalker) return found;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const element = node as Element;
-    if (element === skip) continue;
-    const shadow = shadowOf(element);
-    if (!shadow) continue;
-    const nested = lastMatchInTree(shadow, selector, match, skip);
-    if (nested) found = nested;
-  }
-  return found;
-};
-
 const topDocumentAncestor = <T extends Element>(
   preferred: Element | undefined,
   predicate: (element: Element) => element is T,
@@ -284,13 +260,52 @@ export const inaccessibleFrameShields = (root: Document | ShadowRoot = document,
   return shields;
 };
 
+const topModalInRoot = (
+  root: Document | ShadowRoot,
+  x: number,
+  y: number,
+  openSet: ReadonlySet<Element>,
+  skip: Element,
+): Element | null => {
+  if (typeof root.elementsFromPoint !== "function") return null;
+  for (const item of root.elementsFromPoint(x, y)) {
+    if (item === skip) continue;
+    if (openSet.has(item)) return item;
+    const shadow = shadowOf(item);
+    if (shadow) {
+      const nested = topModalInRoot(shadow, x, y, openSet, skip);
+      if (nested) return nested;
+    }
+    const enclosing = enclosingModalDialog(item, skip);
+    if (enclosing && openSet.has(enclosing)) return enclosing;
+  }
+  return null;
+};
+
 /** Open native modal `<dialog>` in the top document (or its shadow roots), skipping `skip`. */
 export const findOpenModalDialog = (skip: Element, preferred?: Element): Element | null => {
   const ancestor = topDocumentAncestor(preferred, (el): el is Element => isOpenModalDialog(el, skip));
   if (ancestor) return ancestor;
-  const direct = document.querySelector("dialog:modal");
-  if (direct && direct !== skip) return direct;
-  return lastMatchInTree(document, "dialog:modal", (el): el is Element => isOpenModalDialog(el, skip), skip);
+  const open: Array<Element> = [];
+  collectMatchesInTree(document, "dialog:modal", (el): el is Element => isOpenModalDialog(el, skip), skip, open);
+  if (open.length === 0) return null;
+  if (open.length === 1) return open[0]!;
+  const openSet = new Set(open);
+  // Top-layer modal backdrops span the viewport, so probing (0, 0) identifies the topmost modal directly.
+  const atOrigin = topModalInRoot(document, 0, 0, openSet, skip);
+  if (atOrigin) return atOrigin;
+  // When a page sets `dialog::backdrop { pointer-events: none }`, only the active (non-inert) modal hits inside its box.
+  for (const modal of open) {
+    const rect = modal.getBoundingClientRect();
+    const left = Math.max(rect.left, 0);
+    const top = Math.max(rect.top, 0);
+    const right = Math.min(rect.right, window.innerWidth);
+    const bottom = Math.min(rect.bottom, window.innerHeight);
+    if (right <= left || bottom <= top) continue;
+    const hit = topModalInRoot(document, (left + right) / 2, (top + bottom) / 2, openSet, skip);
+    if (hit) return hit;
+  }
+  return open[open.length - 1] ?? null;
 };
 
 /** All open native `popover="auto"` elements in the top document (or its shadow roots), skipping `skip`. */
@@ -561,34 +576,42 @@ const queryHop = (
   return evaluateDocumentXPath(scope as Document, xpath);
 };
 
-/** Resolves locator hops produced by {@link locate} across same-origin frames and open/closed shadow roots. */
-export const resolveLocator = (
+/** Resolves locator hops and collects every connected ShadowRoot traversed along the path, including when a later hop is missing. */
+export const resolveLocatorWithRoots = (
   hops: ReadonlyArray<LocatorHop>,
   root: Document = document,
-): Element | null => {
-  if (hops.length === 0) return null;
+): { readonly element: Element | null; readonly shadowRoots: Array<ShadowRoot> } => {
+  const shadowRoots: Array<ShadowRoot> = [];
+  if (hops.length === 0) return { element: null, shadowRoots };
   let current: Element | null = null;
   for (let i = 0; i < hops.length; i++) {
     const hop = hops[i]!;
     let scope: Document | ShadowRoot | null;
     if (i === 0) {
-      if (hop.root !== "document") return null;
+      if (hop.root !== "document") return { element: null, shadowRoots };
       scope = root;
     } else if (!current) {
-      return null;
+      return { element: null, shadowRoots };
     } else if (hop.root === "frame") {
       scope = safeFrameDocument(current);
     } else if (hop.root === "shadow-root") {
       scope = shadowOf(current);
+      if (scope && scope.host.isConnected) shadowRoots.push(scope);
     } else {
-      return null;
+      return { element: null, shadowRoots };
     }
-    if (!scope) return null;
+    if (!scope) return { element: null, shadowRoots };
     current = queryHop(scope, hop.xpath, hop.root === "shadow-root");
-    if (!current) return null;
+    if (!current) return { element: null, shadowRoots };
   }
-  return current;
+  return { element: current, shadowRoots };
 };
+
+/** Resolves locator hops produced by {@link locate} across same-origin frames and open/closed shadow roots. */
+export const resolveLocator = (
+  hops: ReadonlyArray<LocatorHop>,
+  root: Document = document,
+): Element | null => resolveLocatorWithRoots(hops, root).element;
 
 /**
  * Whether `element` is connected with a visible, non-zero layout box (including off-screen

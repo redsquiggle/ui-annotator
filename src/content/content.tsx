@@ -24,6 +24,7 @@ import {
   isElementRendered,
   isInsideOpenAutoPopover,
   resolveLocator,
+  resolveLocatorWithRoots,
   saveGrab,
   scrollElementIntoView,
   scrollFrom,
@@ -155,9 +156,11 @@ let syncedShowOutlines = false;
 let syncedAnnotations: ReadonlyArray<PageAnnotation> = [];
 const annotationsById = new Map<string, PageAnnotation>();
 const resolvedElements = new Map<string, Element | null>();
+const resolvedShadowRoots = new Map<string, ReadonlyArray<ShadowRoot>>();
 let outlineObserversAttached = false;
 let outlineRafId: number | undefined;
 let outlineNeedsResolve = false;
+let outlineNeedsRepromote = false;
 let outlineResizeObserver: ResizeObserver | undefined;
 const observedResizeElements = new Set<Element>();
 const outlineMutationObservers = new Map<Document, MutationObserver>();
@@ -334,7 +337,19 @@ const isOwnHostMutation = (record: MutationRecord) => {
 };
 
 const onOutlineMutations = (records: ReadonlyArray<MutationRecord>) => {
-  if (records.some((record) => !isOwnHostMutation(record))) {
+  let sawMutation = false;
+  for (const record of records) {
+    if (isOwnHostMutation(record)) continue;
+    sawMutation = true;
+    if (
+      record.type === "attributes" &&
+      record.attributeName === "open" &&
+      (record.target as Element).localName === "dialog"
+    ) {
+      outlineNeedsRepromote = true;
+    }
+  }
+  if (sawMutation) {
     scheduleOutlineRefresh(true);
   }
 };
@@ -346,12 +361,18 @@ const observeOutlineDocument = (doc: Document) => {
   outlineMutationObservers.set(doc, observer);
 };
 
-const syncOutlineShadowObservers = (targets: ReadonlyArray<Element>) => {
+const syncOutlineShadowObservers = (
+  targets: ReadonlyArray<Element>,
+  extraRoots: Iterable<ShadowRoot> = [],
+) => {
   if (!outlineObserversAttached) return;
   const activeRoots = new Set<ShadowRoot>();
   for (const element of targets) {
     if (!element.isConnected) continue;
     for (const root of enclosingShadowRoots(element)) activeRoots.add(root);
+  }
+  for (const root of extraRoots) {
+    if (root.host.isConnected) activeRoots.add(root);
   }
   for (const [root, observer] of Array.from(outlineShadowObservers.entries())) {
     if (!activeRoots.has(root) || !root.host.isConnected) {
@@ -453,6 +474,7 @@ const attachOutlineObservers = () => {
 const detachOutlineObservers = () => {
   cancelOutlineRaf();
   outlineNeedsResolve = false;
+  outlineNeedsRepromote = false;
   if (!outlineObserversAttached) return;
   outlineObserversAttached = false;
   window.removeEventListener("scroll", onOutlineScroll, { capture: true });
@@ -473,7 +495,9 @@ const detachOutlineObservers = () => {
 
 const refreshOutlines = (forceResolve = false) => {
   const resolve = forceResolve || outlineNeedsResolve;
+  const repromote = outlineNeedsRepromote;
   outlineNeedsResolve = false;
+  outlineNeedsRepromote = false;
   if (!shouldShowOutlines()) {
     detachOutlineObservers();
     if (registry.get(outlinesAtom).length > 0) registry.set(outlinesAtom, []);
@@ -483,14 +507,20 @@ const refreshOutlines = (forceResolve = false) => {
   attachOutlineObservers();
   const activeModal = findOpenModalDialog(host);
   const resolvedTargets: Array<Element> = [];
+  const reachableShadowRoots = new Set<ShadowRoot>();
   if (activeModal) resolvedTargets.push(activeModal);
   const candidateOutlines: Array<{ readonly id: string; readonly rect: Rect }> = [];
   const renderedElements: Array<Element> = [];
   for (const annotation of syncedAnnotations) {
     let element = resolvedElements.get(annotation.id);
     if (resolve || !element || !element.isConnected) {
-      element = resolveLocator(annotation.locator, document);
+      const resolved = resolveLocatorWithRoots(annotation.locator, document);
+      element = resolved.element;
       resolvedElements.set(annotation.id, element);
+      resolvedShadowRoots.set(annotation.id, resolved.shadowRoots);
+    }
+    for (const root of resolvedShadowRoots.get(annotation.id) ?? []) {
+      if (root.host.isConnected) reachableShadowRoots.add(root);
     }
     if (!element) continue;
     resolvedTargets.push(element);
@@ -501,7 +531,7 @@ const refreshOutlines = (forceResolve = false) => {
     renderedElements.push(element);
     candidateOutlines.push({ id: annotation.id, rect });
   }
-  syncOutlineShadowObservers(resolvedTargets);
+  syncOutlineShadowObservers(resolvedTargets, reachableShadowRoots);
   syncResizeTargets(renderedElements);
   const buttonPositions = resolveEditButtonPositions(
     candidateOutlines.map((outline) => outline.rect),
@@ -517,7 +547,8 @@ const refreshOutlines = (forceResolve = false) => {
   }
   if (next.length > 0 || registry.get(toastAtom)) {
     const mountParent = activeModal instanceof HTMLElement ? activeModal : document.documentElement;
-    ensureHostPromoted(mountParent, activeModal !== null);
+    if (repromote) promoteHost(mountParent, activeModal !== null);
+    else ensureHostPromoted(mountParent, activeModal !== null);
   } else if (!registry.get(pickerAtom).active) {
     demoteHost();
   }
@@ -537,6 +568,7 @@ const applySyncAnnotations = (showOutlines: boolean, annotations: ReadonlyArray<
   syncedAnnotations = annotations;
   annotationsById.clear();
   resolvedElements.clear();
+  resolvedShadowRoots.clear();
   for (const annotation of annotations) {
     annotationsById.set(annotation.id, annotation);
   }
@@ -912,6 +944,7 @@ const updateLocalNote = (id: string, note: string) => {
 const removeLocalAnnotation = (id: string) => {
   annotationsById.delete(id);
   resolvedElements.delete(id);
+  resolvedShadowRoots.delete(id);
   syncedAnnotations = syncedAnnotations.filter((item) => item.id !== id);
 };
 

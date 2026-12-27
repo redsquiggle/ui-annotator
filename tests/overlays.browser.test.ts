@@ -1618,6 +1618,183 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
     );
   });
 
+  test("outlines and edit pencils reappear after removing and reinserting the sole annotated element in open and closed shadow roots", async () => {
+    await withPage(
+      "/shadow-unmount-remount",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;display:flex;gap:40px;">
+          <div id="open-host" style="width:160px;height:60px;"></div>
+          <div id="closed-host" style="width:160px;height:60px;"></div>
+          <script>
+            const openRoot = document.getElementById("open-host").attachShadow({ mode: "open" });
+            const openBtn = document.createElement("button");
+            openBtn.id = "open-btn";
+            openBtn.textContent = "Open Shadow";
+            openBtn.style.cssText = "padding:12px 18px;";
+            openRoot.append(openBtn);
+
+            const closedRoot = document.getElementById("closed-host").attachShadow({ mode: "closed" });
+            const closedBtn = document.createElement("button");
+            closedBtn.id = "closed-btn";
+            closedBtn.textContent = "Closed Shadow";
+            closedBtn.style.cssText = "padding:12px 18px;";
+            closedRoot.append(closedBtn);
+
+            window.__removeBoth = () => {
+              openBtn.remove();
+              closedBtn.remove();
+            };
+            window.__reinsertBoth = () => {
+              openRoot.append(openBtn);
+              closedRoot.append(closedBtn);
+            };
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotations = [
+          {
+            id: "open-rm",
+            note: "Open note",
+            locator: [
+              { root: "document", xpath: "/html[1]/body[1]/div[1]" },
+              { root: "shadow-root", xpath: "/button[1]" },
+            ],
+          },
+          {
+            id: "closed-rm",
+            note: "Closed note",
+            locator: [
+              { root: "document", xpath: "/html[1]/body[1]/div[2]" },
+              { root: "shadow-root", xpath: "/button[1]" },
+            ],
+          },
+        ];
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations });
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id).sort()).toEqual(["closed-rm", "open-rm"]);
+
+        // Remove the sole annotated element from both shadow roots while hosts stay connected with fixed size.
+        await page.evaluate(() => (window as unknown as { __removeBoth: () => void }).__removeBoth());
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines).toHaveLength(0);
+        expect((await getOverlayState(page))?.editButtons).toHaveLength(0);
+
+        // Reinsert at the same path without resizing or scrolling -> observers remained attached.
+        await page.evaluate(() => (window as unknown as { __reinsertBoth: () => void }).__reinsertBoth());
+        await page.waitForTimeout(80);
+        const restored = await getOverlayState(page);
+        expect(restored?.outlines.map((o) => o.id).sort()).toEqual(["closed-rm", "open-rm"]);
+        expect(restored?.editButtons.map((b) => b.id).sort()).toEqual(["closed-rm", "open-rm"]);
+      },
+    );
+  });
+
+  test("stacked sibling native modal <dialog> outlines stay clickable on the topmost dialog in both A→B and B→A orders", async () => {
+    await withPage(
+      "/stacked-modal-outlines",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;">
+          <button id="bg-btn" style="padding:10px 14px;">Background</button>
+          <dialog id="dlg-a" style="width:260px;height:140px;padding:16px;inset:40px auto auto 40px;">
+            <button id="btn-a" style="padding:12px 18px;">Dialog A</button>
+          </dialog>
+          <dialog id="dlg-b" style="width:260px;height:140px;padding:16px;inset:120px auto auto 180px;">
+            <button id="btn-b" style="padding:12px 18px;">Dialog B</button>
+          </dialog>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotations = [
+          {
+            id: "bg-1",
+            note: "Background note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+          },
+          {
+            id: "a-1",
+            note: "Note A",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/dialog[1]/button[1]" }],
+          },
+          {
+            id: "b-1",
+            note: "Note B",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/dialog[2]/button[1]" }],
+          },
+        ];
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations });
+
+        // Order 1: A then B (B is topmost, A is inert).
+        await page.evaluate(() => {
+          (document.getElementById("dlg-a") as HTMLDialogElement).showModal();
+          (document.getElementById("dlg-b") as HTMLDialogElement).showModal();
+        });
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["b-1"]);
+        expect(await page.evaluate(() => document.getElementById("dlg-b")!.contains(document.querySelector("ui-annotator")))).toBe(true);
+
+        const bBox = await getShadowBox(page, "[data-annotation-edit='b-1']");
+        await page.mouse.click(bBox.x + bBox.width / 2, bBox.y + bBox.height / 2);
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.textareaValue).toBe("Note B");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+
+        // Closing B restores A's clickable outline.
+        await page.evaluate(() => (document.getElementById("dlg-b") as HTMLDialogElement).close());
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["a-1"]);
+        expect(await page.evaluate(() => document.getElementById("dlg-a")!.contains(document.querySelector("ui-annotator")))).toBe(true);
+
+        const aAfterBBox = await getShadowBox(page, "[data-annotation-edit='a-1']");
+        await page.mouse.click(aAfterBBox.x + aAfterBBox.width / 2, aAfterBBox.y + aAfterBBox.height / 2);
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.textareaValue).toBe("Note A");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+
+        // Order 2: B then A (A is topmost, B is inert).
+        await page.evaluate(() => {
+          (document.getElementById("dlg-a") as HTMLDialogElement).close();
+          (document.getElementById("dlg-b") as HTMLDialogElement).showModal();
+          (document.getElementById("dlg-a") as HTMLDialogElement).showModal();
+        });
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["a-1"]);
+        expect(await page.evaluate(() => document.getElementById("dlg-a")!.contains(document.querySelector("ui-annotator")))).toBe(true);
+
+        const aBox = await getShadowBox(page, "[data-annotation-edit='a-1']");
+        await page.mouse.click(aBox.x + aBox.width / 2, aBox.y + aBox.height / 2);
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.textareaValue).toBe("Note A");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+
+        // Closing A restores B's clickable outline.
+        await page.evaluate(() => (document.getElementById("dlg-a") as HTMLDialogElement).close());
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["b-1"]);
+        expect(await page.evaluate(() => document.getElementById("dlg-b")!.contains(document.querySelector("ui-annotator")))).toBe(true);
+
+        const bAfterABox = await getShadowBox(page, "[data-annotation-edit='b-1']");
+        await page.mouse.click(bAfterABox.x + bAfterABox.width / 2, bAfterABox.y + bAfterABox.height / 2);
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.textareaValue).toBe("Note B");
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+
+        // Closing the last dialog restores host to documentElement and shows the background outline again.
+        await page.evaluate(() => (document.getElementById("dlg-b") as HTMLDialogElement).close());
+        await page.waitForTimeout(80);
+        expect(await page.evaluate(() => document.querySelector("ui-annotator")?.parentElement === document.documentElement)).toBe(true);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["bg-1"]);
+      },
+    );
+  });
+
   test("outline edit button inside an open native modal <dialog> is clickable and restores when dialog closes", async () => {
     await withPage(
       "/modal-outline-click",
