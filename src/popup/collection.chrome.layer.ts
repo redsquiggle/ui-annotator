@@ -1,6 +1,7 @@
 import { Effect, Layer, Option, Queue, Schema, Stream } from "effect";
 
-import { Grab, grabStorageKey } from "../grab/grab.models.ts";
+import type { ContentCommand } from "../content/content.tsx";
+import { Grab, grabStorageKey, type PageAnnotation, pageUrlKey } from "../grab/grab.models.ts";
 import {
   DEFAULT_SETTINGS,
   decodeSettings,
@@ -140,6 +141,75 @@ const tabChanges = Stream.callback<void>(
   { bufferSize: 1, strategy: "sliding" },
 );
 
+const isHttpUrl = (url: string | undefined): url is string =>
+  url !== undefined && (url.startsWith("http://") || url.startsWith("https://"));
+
+const toPageAnnotation = ({ id, note, locator }: Grab): PageAnnotation => ({ id, note, locator });
+
+const matchingSavedAnnotations = (grabs: ReadonlyArray<Grab>, url: string): Array<PageAnnotation> => {
+  const key = pageUrlKey(url);
+  return grabs
+    .filter((grab) => grab.archivedAt === undefined && pageUrlKey(grab.page.url) === key)
+    .map(toPageAnnotation);
+};
+
+const sameIdSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
+  a.size === b.size && [...a].every((id) => b.has(id));
+
+const sendToTabWithInjection = async <T>(tabId: number, message: ContentCommand): Promise<T | undefined> => {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+    return await chrome.tabs.sendMessage(tabId, message);
+  }
+};
+
+const probeActiveTabGrabs = async (): Promise<ReadonlySet<string>> => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (tab?.id === undefined || !isHttpUrl(tab.url)) return new Set();
+  const grabs = await readGrabs();
+  const matching = matchingSavedAnnotations(grabs, tab.url);
+  if (matching.length === 0) return new Set();
+  const response = await sendToTabWithInjection<{ ok?: boolean; ids?: ReadonlyArray<string> }>(tab.id, {
+    type: "probe-grabs",
+    annotations: matching.map(({ id, locator }) => ({ id, locator })),
+  });
+  if (!response?.ok || !Array.isArray(response.ids)) return new Set();
+  const allowed = new Set(matching.map(({ id }) => id));
+  return new Set(response.ids.filter((id): id is string => typeof id === "string" && allowed.has(id)));
+};
+
+const grabAndTabChanges = Stream.callback<void>(
+  (queue) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const refresh = () => {
+          Queue.offerUnsafe(queue, undefined);
+        };
+        const updated = (_: number, change: { url?: string; status?: string }, tab: chrome.tabs.Tab) => {
+          if (tab.active && (change.url !== undefined || change.status === "complete")) refresh();
+        };
+        const storageChanged = (changes: Record<string, unknown>, area: string) => {
+          if (area === "local" && Object.keys(changes).some((key) => key.startsWith(prefix))) refresh();
+        };
+        chrome.tabs.onActivated.addListener(refresh);
+        chrome.tabs.onUpdated.addListener(updated);
+        chrome.windows.onFocusChanged.addListener(refresh);
+        chrome.storage.onChanged.addListener(storageChanged);
+        refresh();
+        return () => {
+          chrome.tabs.onActivated.removeListener(refresh);
+          chrome.tabs.onUpdated.removeListener(updated);
+          chrome.windows.onFocusChanged.removeListener(refresh);
+          chrome.storage.onChanged.removeListener(storageChanged);
+        };
+      }),
+      (unsubscribe) => Effect.sync(unsubscribe),
+    ),
+  { bufferSize: 1, strategy: "sliding" },
+);
+
 /** The Chrome implementation as a plain object, so the service worker can swap the clipboard. */
 export const chromeCollection: Collection["Service"] = {
   grabs: storageReads.pipe(
@@ -217,6 +287,40 @@ export const chromeCollection: Collection["Service"] = {
     () => chrome.tabs.create({ url: SHORTCUT_URL }),
     "Open chrome://extensions/shortcuts in Chrome to change bindings",
   ).pipe(Effect.asVoid),
+  renderedGrabIds: grabAndTabChanges.pipe(
+    Stream.mapEffect(() =>
+      attempt(probeActiveTabGrabs).pipe(Effect.orElseSucceed((): ReadonlySet<string> => new Set())),
+    ),
+    Stream.changesWith(sameIdSet),
+  ),
+  setShowOutlines: (show) =>
+    attempt(
+      () =>
+        withStorageLock(async () => {
+          const current = await readSettings();
+          const next: Settings = { ...current, showOutlines: show };
+          await setWithQuotaCompactionUnlocked({ [SETTINGS_STORAGE_KEY]: encodeSettings(next) });
+        }),
+      "Couldn't update outlines setting",
+    ),
+  openGrabOnPage: (grab) =>
+    attempt(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (tab?.id === undefined) throw new Error("no active tab");
+      if (!isHttpUrl(tab.url)) {
+        throw new Error("Chrome blocks editing on browser and store pages");
+      }
+      if (pageUrlKey(tab.url) !== pageUrlKey(grab.page.url)) {
+        throw new Error("Switch to this grab's page to open it");
+      }
+      const response = await sendToTabWithInjection<{ ok?: boolean; message?: string }>(tab.id, {
+        type: "open-grab-editor",
+        annotation: toPageAnnotation(grab),
+      });
+      if (!response?.ok) {
+        throw new Error(response?.message ?? "Could not find this element on the page.");
+      }
+    }, "Couldn't open grab on this page"),
 };
 
 /** @see {@link Collection} */

@@ -13,6 +13,15 @@ export class CollectionError extends Schema.TaggedError<CollectionError>()("Coll
   message: Schema.String,
 }) {}
 
+export type CollectionOutlineOperations = {
+  /** Saved grab IDs currently rendered in the active tab (empty on restricted/unmatched pages). */
+  readonly renderedGrabIds: Stream.Stream<ReadonlySet<string>>;
+  /** Persists showOutlines without disturbing unsaved Settings template drafts. */
+  readonly setShowOutlines: (show: boolean) => Effect.Effect<void, CollectionError>;
+  /** Scrolls to a Saved grab on the active tab and opens its edit dialog. */
+  readonly openGrabOnPage: (grab: Grab) => Effect.Effect<void, CollectionError>;
+};
+
 /**
  * The browser operations the panel needs.
  *
@@ -41,7 +50,7 @@ export class Collection extends Context.Service<
     readonly shortcuts: Effect.Effect<ReadonlyArray<ShortcutCommand>>;
     /** Opens Chrome's extension shortcuts page. */
     readonly openShortcuts: Effect.Effect<void, CollectionError>;
-  }
+  } & CollectionOutlineOperations
 >()("ui-annotator/Collection") {}
 
 /** Validates Mustache syntax for both settings templates. */

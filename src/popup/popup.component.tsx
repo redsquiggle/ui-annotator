@@ -4,17 +4,22 @@ import { Option } from "effect";
 import { Atom, AsyncResult } from "effect/reactivity";
 import { useEffect, useState } from "react";
 
-import type { Grab } from "../grab/grab.models.ts";
+import { type Grab, pageUrlKey } from "../grab/grab.models.ts";
 import { describeElement } from "../grab/grab.prompt.ts";
+import { DEFAULT_SETTINGS } from "../settings/settings.models.ts";
 import {
   activePageUrlAtom,
   copyAtom,
   grabsAtom,
+  openGrabOnPageAtom,
   originFilterAtom,
   pendingDeleteAtom,
   type PopupView,
   removeAtom,
+  renderedGrabIdsAtom,
   selectedAtom,
+  setShowOutlinesAtom,
+  settingsAtom,
   shortcutsAtom,
   startAtom,
   viewAtom,
@@ -51,11 +56,11 @@ const styles = stylex.create({
     borderBottomStyle: "solid",
     borderBottomColor: "#e5e7eb",
   },
-  site: { display: "flex", gap: 8, alignItems: "center", flex: "1 1 232px", minWidth: 0 },
-  tabs: { display: "flex", flexGrow: 1, gap: 2, padding: 2, borderRadius: 8, backgroundColor: "#f3f4f6" },
+  site: { display: "flex", gap: 8, alignItems: "center", flex: "1 1 100%", minWidth: 0 },
+  tabs: { display: "flex", flex: "1 1 auto", minWidth: 0, gap: 2, padding: 2, borderRadius: 8, backgroundColor: "#f3f4f6" },
   tab: {
     flexGrow: 1,
-    padding: "3px 10px",
+    padding: "3px 7px",
     borderRadius: 6,
     borderWidth: 0,
     backgroundColor: "transparent",
@@ -64,8 +69,37 @@ const styles = stylex.create({
     cursor: "pointer",
     outline: focusRing,
     outlineOffset: 2,
+    whiteSpace: "nowrap",
   },
   activeTab: { backgroundColor: "white", color: "#111827", boxShadow: "0 1px 2px rgb(0 0 0 / 0.1)" },
+  outlinesControl: { display: "flex", alignItems: "center", gap: 6, flexShrink: 0 },
+  outlinesLabel: { font: `500 12px/16px ${font}`, color: "#374151", cursor: "pointer", whiteSpace: "nowrap" },
+  switch: {
+    position: "relative",
+    flexShrink: 0,
+    width: 32,
+    height: 18,
+    padding: 2,
+    borderWidth: 0,
+    borderRadius: 999,
+    backgroundColor: "#6b7280",
+    cursor: "pointer",
+    outline: focusRing,
+    outlineOffset: 2,
+    transition: "background-color 120ms ease",
+  },
+  switchChecked: { backgroundColor: accent },
+  switchThumb: {
+    display: "block",
+    width: 14,
+    height: 14,
+    borderRadius: "50%",
+    backgroundColor: "white",
+    boxShadow: "0 1px 2px rgb(0 0 0 / 0.2)",
+    transform: "translateX(0)",
+    transition: "transform 120ms ease",
+  },
+  switchThumbChecked: { transform: "translateX(14px)" },
   select: {
     minWidth: 0,
     flex: "1 1 0",
@@ -123,6 +157,8 @@ const styles = stylex.create({
     outlineOffset: 2,
     whiteSpace: "nowrap",
   },
+  rowActions: { display: "grid", gap: 4, alignContent: "start" },
+  rowButton: { padding: "3px 8px", font: `500 12px/16px ${font}` },
   primary: { backgroundColor: { default: accent, ":hover": "#1d4ed8" }, borderColor: accent, color: "white" },
   footer: { overflowWrap: "anywhere", padding: "8px 12px", minHeight: 18 },
   error: { margin: 0, color: "#b91c1c" },
@@ -153,12 +189,23 @@ const failureMessage = <A, E extends { readonly message: string }>(result: Async
       })
     : undefined;
 
-const GrabRow = ({ grab, index, selected, deleting, onToggle, onRemove }: {
+const GrabRow = ({
+  grab,
+  index,
+  selected,
+  deleting,
+  canOpenOnPage,
+  onToggle,
+  onOpenOnPage,
+  onRemove,
+}: {
   grab: Grab;
   index: number;
   selected: boolean;
   deleting: boolean;
+  canOpenOnPage: boolean;
   onToggle: () => void;
+  onOpenOnPage: () => void;
   onRemove: () => void;
 }) => {
   const checkboxId = `grab-${grab.id}`;
@@ -182,15 +229,29 @@ const GrabRow = ({ grab, index, selected, deleting, onToggle, onRemove }: {
           {grab.page.title || grab.page.url}
         </p>
       </div>
-      <button
-        type="button"
-        {...stylex.props(styles.button)}
-        aria-label={`Delete grab ${index + 1}`}
-        disabled={deleting}
-        onClick={onRemove}
-      >
-        Delete
-      </button>
+      <div {...stylex.props(styles.rowActions)}>
+        {canOpenOnPage && (
+          <button
+            type="button"
+            {...stylex.props(styles.button, styles.rowButton)}
+            aria-label={`Edit grab ${index + 1} on page`}
+            title="Scroll to element and edit note"
+            disabled={deleting}
+            onClick={onOpenOnPage}
+          >
+            Edit
+          </button>
+        )}
+        <button
+          type="button"
+          {...stylex.props(styles.button, styles.rowButton)}
+          aria-label={`Delete grab ${index + 1}`}
+          disabled={deleting}
+          onClick={onRemove}
+        >
+          Delete
+        </button>
+      </div>
     </li>
   );
 };
@@ -228,6 +289,8 @@ const DeleteDialog = ({ count, onConfirm, onClose }: { count: number; onConfirm:
 
 export const Popup = () => {
   const grabsResult = useAtomValue(grabsAtom);
+  const settingsResult = useAtomValue(settingsAtom);
+  const renderedGrabIdsResult = useAtomValue(renderedGrabIdsAtom);
   const shortcutsResult = useAtomValue(shortcutsAtom);
   const refreshShortcuts = useAtomRefresh(shortcutsAtom);
   const activeUrl = AsyncResult.getOrElse(useAtomValue(activePageUrlAtom), () => undefined);
@@ -239,8 +302,15 @@ export const Popup = () => {
   const [removeResult, remove] = useAtom(removeAtom);
   const [pendingDelete, setPendingDelete] = useAtom(pendingDeleteAtom);
   const [startResult, start] = useAtom(startAtom);
+  const [setShowOutlinesResult, setShowOutlines] = useAtom(setShowOutlinesAtom);
+  const [openGrabResult, openGrab] = useAtom(openGrabOnPageAtom);
   const archivedView = view === "archived";
   const settingsView = view === "settings";
+  const showOutlines = AsyncResult.getOrElse(settingsResult, () => DEFAULT_SETTINGS).showOutlines;
+  const renderedGrabIds = AsyncResult.getOrElse(
+    renderedGrabIdsResult,
+    (): ReadonlySet<string> => new Set(),
+  );
 
   useEffect(() => {
     const refreshIfVisible = () => {
@@ -263,6 +333,7 @@ export const Popup = () => {
   // Keep the last good list on screen while the stream updates.
   const grabs = AsyncResult.getOrElse(grabsResult, () => [] as ReadonlyArray<Grab>);
   const activeOrigin = activeUrl ? originOf(activeUrl) : undefined;
+  const activeKey = activeUrl !== undefined ? pageUrlKey(activeUrl) : undefined;
   const filter = originFilter ?? activeOrigin ?? allSites;
   const inView = grabs.filter(({ archivedAt }) => (archivedAt !== undefined) === archivedView);
   const savedCount = grabs.filter(({ archivedAt }) => archivedAt === undefined).length;
@@ -272,34 +343,49 @@ export const Popup = () => {
   const allSelected = visible.length > 0 && selected.length === visible.length;
   const copying = copyResult.waiting;
   const deleting = removeResult.waiting;
+  const opening = openGrabResult.waiting;
   // Starting one resets another's atom, so these actions never overlap.
-  const busy = copying || deleting;
+  const busy = copying || deleting || opening;
   const copyError = failureMessage(copyResult);
   // A retry clears the last failure while it runs.
   const removeError = deleting ? undefined : failureMessage(removeResult);
+  const openGrabError = opening ? undefined : failureMessage(openGrabResult);
+  const outlinesError = setShowOutlinesResult.waiting ? undefined : failureMessage(setShowOutlinesResult);
   const error = copyError
     ? `${copyError}. Nothing was copied; your grabs and selection are kept, so you can try again.`
     : removeError
       ? `${removeError}. Try again.`
-      : (failureMessage(startResult) ?? failureMessage(grabsResult));
+      : (openGrabError ?? outlinesError ?? failureMessage(startResult) ?? failureMessage(grabsResult));
   const status = deleting
     ? "Deleting…"
-    : AsyncResult.isSuccess(removeResult)
-      ? `Deleted ${plural(removeResult.value, "grab")} from this device.`
-      : AsyncResult.isSuccess(copyResult) && !copying
-        ? formatCopyStatus(copyResult.value.count, copyResult.value.archived, copiedFromArchived)
-        : "";
+    : opening
+      ? "Opening grab…"
+      : AsyncResult.isSuccess(removeResult)
+        ? `Deleted ${plural(removeResult.value, "grab")} from this device.`
+        : AsyncResult.isSuccess(copyResult) && !copying
+          ? formatCopyStatus(copyResult.value.count, copyResult.value.archived, copiedFromArchived)
+          : AsyncResult.isSuccess(openGrabResult)
+            ? "Opened grab on page."
+            : "";
   // Only one outcome shows at a time; starting an action clears the other's.
   const copyNow = (grabs: ReadonlyArray<Grab>) => {
     setCopiedFromArchived(archivedView || (grabs.length > 0 && grabs.every(({ archivedAt }) => archivedAt !== undefined)));
     start(Atom.Reset);
     remove(Atom.Reset);
+    openGrab(Atom.Reset);
     copy(grabs);
   };
   const deleteNow = (ids: ReadonlyArray<string>) => {
     start(Atom.Reset);
     copy(Atom.Reset);
+    openGrab(Atom.Reset);
     remove(ids);
+  };
+  const openGrabNow = (grab: Grab) => {
+    start(Atom.Reset);
+    copy(Atom.Reset);
+    remove(Atom.Reset);
+    openGrab(grab);
   };
 
   const toggle = (id: string) =>
@@ -337,6 +423,7 @@ export const Popup = () => {
             onClick={() => {
               copy(Atom.Reset);
               remove(Atom.Reset);
+              openGrab(Atom.Reset);
               start();
             }}
             disabled={busy || startResult.waiting}
@@ -365,6 +452,21 @@ export const Popup = () => {
               {label}
             </button>
           ))}
+        </div>
+        <div {...stylex.props(styles.outlinesControl)}>
+          <label htmlFor="show-outlines" {...stylex.props(styles.outlinesLabel)}>
+            Outlines
+          </label>
+          <button
+            id="show-outlines"
+            type="button"
+            role="switch"
+            aria-checked={showOutlines}
+            {...stylex.props(styles.switch, showOutlines && styles.switchChecked)}
+            onClick={() => setShowOutlines(!showOutlines)}
+          >
+            <span {...stylex.props(styles.switchThumb, showOutlines && styles.switchThumbChecked)} />
+          </button>
         </div>
         {!settingsView && (
           <label {...stylex.props(styles.site)}>
@@ -436,7 +538,15 @@ export const Popup = () => {
                   index={index}
                   selected={chosen.has(grab.id)}
                   deleting={busy}
+                  canOpenOnPage={
+                    !archivedView &&
+                    grab.archivedAt === undefined &&
+                    activeKey !== undefined &&
+                    pageUrlKey(grab.page.url) === activeKey &&
+                    renderedGrabIds.has(grab.id)
+                  }
                   onToggle={() => toggle(grab.id)}
+                  onOpenOnPage={() => openGrabNow(grab)}
                   onRemove={() => setPendingDelete([grab.id])}
                 />
               ))}

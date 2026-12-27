@@ -1,6 +1,7 @@
 import { Effect, Stream } from "effect";
 import { Atom } from "effect/reactivity";
 
+import type { Grab } from "../grab/grab.models.ts";
 import type { Settings } from "../settings/settings.models.ts";
 import { collectionChromeLayer } from "./collection.chrome.layer.ts";
 import { Collection, copyGrabs } from "./collection.service.ts";
@@ -67,4 +68,16 @@ export const removeAtom = collectionRuntime.fn((ids: ReadonlyArray<string>) =>
 
 export const startAtom = collectionRuntime.fn(() =>
   Collection.use(({ startSelection }) => startSelection),
+);
+
+export const renderedGrabIdsAtom = collectionRuntime.atom(
+  Stream.unwrap(Collection.useSync(({ renderedGrabIds }) => renderedGrabIds)),
+);
+
+export const setShowOutlinesAtom = collectionRuntime.fn((show: boolean) =>
+  Collection.use(({ setShowOutlines }) => setShowOutlines(show)),
+);
+
+export const openGrabOnPageAtom = collectionRuntime.fn((grab: Grab) =>
+  Collection.use(({ openGrabOnPage }) => openGrabOnPage(grab)),
 );

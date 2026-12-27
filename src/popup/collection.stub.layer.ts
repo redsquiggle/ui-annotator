@@ -55,6 +55,11 @@ const defaultStubShortcuts: ReadonlyArray<ShortcutCommand> = [
   },
 ];
 
+export type CollectionStubOutlineOptions = {
+  readonly renderedGrabIds?: ReadonlyArray<string>;
+  readonly failOpenGrab?: boolean;
+};
+
 export type CollectionStubOptions = {
   readonly grabs?: ReadonlyArray<Grab>;
   readonly failCopy?: boolean;
@@ -64,7 +69,7 @@ export type CollectionStubOptions = {
   readonly settings?: Settings;
   readonly shortcuts?: ReadonlyArray<ShortcutCommand>;
   readonly readShortcuts?: () => ReadonlyArray<ShortcutCommand>;
-};
+} & CollectionStubOutlineOptions;
 
 /** In-memory Collection for Storybook. @see {@link Collection} */
 export const collectionStubLayer = ({
@@ -76,6 +81,8 @@ export const collectionStubLayer = ({
   settings = DEFAULT_SETTINGS,
   shortcuts = defaultStubShortcuts,
   readShortcuts,
+  renderedGrabIds = [],
+  failOpenGrab = false,
 }: CollectionStubOptions = {}) =>
   Layer.effect(Collection)(
     Effect.gen(function* () {
@@ -124,6 +131,17 @@ export const collectionStubLayer = ({
         openShortcuts: Effect.fail(
           new CollectionError({ message: "Open chrome://extensions/shortcuts in Chrome to change bindings." }),
         ),
+        renderedGrabIds: Stream.succeed(new Set(renderedGrabIds)),
+        setShowOutlines: (show) =>
+          SubscriptionRef.update(settingsStore, (current) => ({ ...current, showOutlines: show })),
+        openGrabOnPage: () =>
+          failOpenGrab
+            ? Effect.fail(
+                new CollectionError({
+                  message: "Couldn't open grab on this page (Could not find this element on the page.)",
+                }),
+              )
+            : Effect.void,
       });
     }),
   );

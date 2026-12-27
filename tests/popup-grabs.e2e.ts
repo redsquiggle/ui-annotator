@@ -46,4 +46,45 @@ describe("side panel grabs", () => {
     await expect(screen.getByRole("status")).toHaveText("Deleted 1 grab from this device.");
     await expect(screen.getByRole("listitem")).toHaveCount(0);
   });
+
+  test("toggling outlines persists across views even with an invalid Settings template draft", async ({ app, screen }) => {
+    await app.open("/iframe.html?id=popup--grabs&viewMode=story");
+    const outlines = screen.getByRole("switch", "Outlines");
+    await expect(outlines).toHaveAttribute("aria-checked", "true");
+    await outlines.tap();
+    await expect(outlines).toHaveAttribute("aria-checked", "false");
+
+    await screen.getByRole("button", "Settings").tap();
+    const itemTemplate = screen.getByLabel("Item template");
+    await itemTemplate.fill("{{#note}}Broken");
+    await expect(screen.getByRole("alert")).toContainText("Unclosed section");
+
+    await outlines.tap();
+    await expect(outlines).toHaveAttribute("aria-checked", "true");
+    await expect(screen.getByRole("alert")).toContainText("Unclosed section");
+
+    await screen.getByRole("button", "Saved").tap();
+    await expect(outlines).toHaveAttribute("aria-checked", "true");
+  });
+
+  test("only rendered Saved grabs on the active page show the scroll-and-edit button", async ({ app, screen }) => {
+    await app.open("/iframe.html?id=popup--open-grab-actions&viewMode=story");
+    await expect(screen.getByRole("listitem")).toHaveCount(3);
+    await expect(screen.getByRole("button", "Edit grab 1 on page")).toBeVisible();
+    await expect(screen.getByRole("button", "Edit grab 2 on page")).toHaveCount(0);
+    await expect(screen.getByRole("button", "Edit grab 3 on page")).toHaveCount(0);
+
+    await screen.getByRole("button", "Archived").tap();
+    await expect(screen.getByRole("listitem")).toHaveCount(1);
+    await expect(screen.getByRole("button", "Edit grab 1 on page")).toHaveCount(0);
+  });
+
+  test("a failed open-grab action shows an error without losing grabs or selection", async ({ app, screen }) => {
+    await app.open("/iframe.html?id=popup--open-grab-fails&viewMode=story");
+    await screen.getByRole("checkbox", "Select all").check();
+    await screen.getByRole("button", "Edit grab 1 on page").tap();
+    await expect(screen.getByRole("alert")).toContainText("Couldn't open grab on this page");
+    await expect(screen.getByRole("listitem")).toHaveCount(1);
+    await expect(screen.getByRole("checkbox", "1 selected")).toBeChecked();
+  });
 });

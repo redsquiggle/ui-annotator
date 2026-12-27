@@ -656,3 +656,243 @@ test("startSelection injects content.js and sends toggle-picker to the active ta
     else Reflect.deleteProperty(globalThis, "chrome");
   }
 });
+
+test("setShowOutlines locks storage, updates only showOutlines, and defaults cleanly when absent", async () => {
+  const existing: Settings = {
+    wrapperTemplate: "Review ({{count}}):\n{{grabs}}",
+    itemTemplate: "- {{text}}",
+    archiveOnCopy: false,
+    showOutlines: true,
+  };
+
+  await withChromeStorage(
+    {
+      [SETTINGS_STORAGE_KEY]: existing,
+      unrelated: { keep: true },
+    },
+    async (mock) => {
+      await Effect.runPromise(chromeCollection.setShowOutlines(false));
+      expect(mock.data[SETTINGS_STORAGE_KEY]).toEqual({ ...existing, showOutlines: false });
+      expect(mock.data.unrelated).toEqual({ keep: true });
+      expect(mock.lockRequests).toEqual([{ name: "ui-annotator:storage.local", mode: "exclusive" }]);
+    },
+  );
+
+  await withChromeStorage({}, async (mock) => {
+    await Effect.runPromise(chromeCollection.setShowOutlines(false));
+    expect(mock.data[SETTINGS_STORAGE_KEY]).toEqual({ ...DEFAULT_SETTINGS, showOutlines: false });
+  });
+});
+
+test("renderedGrabIds skips restricted or unmatched tabs, probes matching saved grabs, and ignores settings changes", async () => {
+  const makeEvent = <Args extends unknown[]>() => {
+    const listeners = new Set<(...args: Args) => void>();
+    return {
+      addListener: (listener: (...args: Args) => void) => listeners.add(listener),
+      removeListener: (listener: (...args: Args) => void) => listeners.delete(listener),
+      emit: (...args: Args) => listeners.forEach((listener) => listener(...args)),
+      listeners,
+    };
+  };
+
+  const onActivated = makeEvent<[]>();
+  const onUpdated = makeEvent<[number, { url?: string; status?: string }, { active: boolean }]>();
+  const onFocusChanged = makeEvent<[]>();
+  const onStorageChanged = makeEvent<[Record<string, unknown>, string]>();
+
+  const matchingA = makeGrab("match-a", { page: { title: "Checkout", url: "https://example.test/checkout#top" } });
+  const matchingB = makeGrab("match-b", { page: { title: "Checkout", url: "https://example.test/checkout" } });
+  const otherPath = makeGrab("other-path", { page: { title: "Cart", url: "https://example.test/cart" } });
+  const archivedSameUrl = makeGrab("archived", {
+    page: { title: "Checkout", url: "https://example.test/checkout" },
+    archivedAt: 123,
+  });
+
+  const storage: Record<string, unknown> = {
+    [grabStorageKey(matchingA.id)]: matchingA,
+    [grabStorageKey(matchingB.id)]: matchingB,
+    [grabStorageKey(otherPath.id)]: otherPath,
+    [grabStorageKey(archivedSameUrl.id)]: archivedSameUrl,
+  };
+
+  let activeTab = { id: 1, url: "chrome://settings" };
+  let injected = false;
+  let injectShouldFail = false;
+  const calls: Array<unknown> = [];
+
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      storage: {
+        onChanged: onStorageChanged,
+        local: {
+          get: async () => structuredClone(storage),
+        },
+      },
+      tabs: {
+        onActivated,
+        onUpdated,
+        query: async () => [activeTab],
+        sendMessage: async (tabId: number, message: unknown) => {
+          calls.push({ kind: "sendMessage", tabId, message });
+          if (!injected) throw new Error("Receiving end does not exist.");
+          return { ok: true, ids: [matchingA.id, "unexpected-id"] };
+        },
+      },
+      windows: { onFocusChanged },
+      scripting: {
+        executeScript: async (injection: unknown) => {
+          calls.push({ kind: "executeScript", injection });
+          if (injectShouldFail) throw new Error("Cannot access contents of url");
+          injected = true;
+          return [];
+        },
+      },
+    },
+  });
+
+  try {
+    const seq: Array<Array<string>> = [];
+    await Effect.runPromise(
+      chromeCollection.renderedGrabIds.pipe(
+        Stream.take(3),
+        Stream.runForEach((ids) =>
+          Effect.promise(async () => {
+            seq.push([...ids].sort());
+            if (seq.length === 1) {
+              expect(calls).toHaveLength(0);
+              activeTab = { id: 2, url: "https://other.test/empty" };
+              onActivated.emit();
+              await flushMicrotasks();
+              expect(calls).toHaveLength(0);
+
+              // Settings change must not trigger a probe.
+              onStorageChanged.emit({ [SETTINGS_STORAGE_KEY]: { newValue: DEFAULT_SETTINGS } }, "local");
+              await flushMicrotasks();
+              expect(calls).toHaveLength(0);
+
+              activeTab = { id: 3, url: "https://example.test/checkout" };
+              onUpdated.emit(3, { url: activeTab.url }, { active: true });
+            } else if (seq.length === 2) {
+              // Injects once and probes only the matching saved grabs.
+              expect(calls).toEqual([
+                {
+                  kind: "sendMessage",
+                  tabId: 3,
+                  message: {
+                    type: "probe-grabs",
+                    annotations: [
+                      { id: matchingA.id, locator: matchingA.locator },
+                      { id: matchingB.id, locator: matchingB.locator },
+                    ],
+                  },
+                },
+                { kind: "executeScript", injection: { target: { tabId: 3 }, files: ["content.js"] } },
+                {
+                  kind: "sendMessage",
+                  tabId: 3,
+                  message: {
+                    type: "probe-grabs",
+                    annotations: [
+                      { id: matchingA.id, locator: matchingA.locator },
+                      { id: matchingB.id, locator: matchingB.locator },
+                    ],
+                  },
+                },
+              ]);
+
+              // Switching to a restricted http page where injection throws emits empty set cleanly.
+              injected = false;
+              injectShouldFail = true;
+              activeTab = { id: 4, url: "https://example.test/checkout" };
+              onActivated.emit();
+            }
+          }),
+        ),
+        Effect.timeout("2 seconds"),
+      ),
+    );
+
+    expect(seq).toEqual([[], [matchingA.id], []]);
+    expect(onActivated.listeners.size).toBe(0);
+    expect(onUpdated.listeners.size).toBe(0);
+    expect(onFocusChanged.listeners.size).toBe(0);
+    expect(onStorageChanged.listeners.size).toBe(0);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "chrome", previous);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
+});
+
+test("openGrabOnPage injects when needed, fails cleanly on missing element without re-injecting, and rejects restricted or mismatched tabs", async () => {
+  const grab = makeGrab("g1", { page: { title: "Checkout", url: "https://example.test/checkout#hash" } });
+  let activeTab: { id?: number; url?: string } = { id: 10, url: "chrome://extensions" };
+  let injected = false;
+  let reply: { ok?: boolean; message?: string } = { ok: true };
+  const calls: Array<unknown> = [];
+
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      tabs: {
+        query: async () => [activeTab],
+        sendMessage: async (tabId: number, message: unknown) => {
+          calls.push({ kind: "sendMessage", tabId, message });
+          if (!injected) throw new Error("Receiving end does not exist.");
+          return reply;
+        },
+      },
+      scripting: {
+        executeScript: async (injection: unknown) => {
+          calls.push({ kind: "executeScript", injection });
+          injected = true;
+          return [];
+        },
+      },
+    },
+  });
+
+  try {
+    const restrictedErr = await Effect.runPromise(chromeCollection.openGrabOnPage(grab).pipe(Effect.flip));
+    expect(restrictedErr.message).toContain("browser and store pages");
+    expect(calls).toHaveLength(0);
+
+    activeTab = { id: 10, url: "https://example.test/cart" };
+    const mismatchErr = await Effect.runPromise(chromeCollection.openGrabOnPage(grab).pipe(Effect.flip));
+    expect(mismatchErr.message).toContain("Switch to this grab's page");
+    expect(calls).toHaveLength(0);
+
+    activeTab = { id: 10, url: "https://example.test/checkout" };
+    await Effect.runPromise(chromeCollection.openGrabOnPage(grab));
+    expect(calls).toEqual([
+      {
+        kind: "sendMessage",
+        tabId: 10,
+        message: {
+          type: "open-grab-editor",
+          annotation: { id: grab.id, note: grab.note, locator: grab.locator },
+        },
+      },
+      { kind: "executeScript", injection: { target: { tabId: 10 }, files: ["content.js"] } },
+      {
+        kind: "sendMessage",
+        tabId: 10,
+        message: {
+          type: "open-grab-editor",
+          annotation: { id: grab.id, note: grab.note, locator: grab.locator },
+        },
+      },
+    ]);
+
+    calls.length = 0;
+    reply = { ok: false, message: "Could not find this element on the page." };
+    const missingErr = await Effect.runPromise(chromeCollection.openGrabOnPage(grab).pipe(Effect.flip));
+    expect(missingErr.message).toContain("Could not find this element on the page.");
+    expect(calls).toHaveLength(1);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "chrome", previous);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
+});

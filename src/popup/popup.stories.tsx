@@ -339,3 +339,70 @@ export const ShortcutsRefreshOnSettingsEntry: Story = {
     );
   },
 };
+
+export const OutlinesToggle: Story = {
+  args: {},
+  play: async ({ canvas, userEvent }) => {
+    const outlinesSwitch = await canvas.findByRole("switch", { name: "Outlines" });
+    assertText(outlinesSwitch.getAttribute("aria-checked") ?? "", "true", "outlines default on");
+    await userEvent.click(outlinesSwitch);
+    assertText(outlinesSwitch.getAttribute("aria-checked") ?? "", "false", "outlines toggled off");
+
+    // Toggling outlines still succeeds while Settings holds an invalid template draft.
+    await userEvent.click(canvas.getByRole("button", { name: "Settings" }));
+    const itemField = (await canvas.findByLabelText("Item template")) as HTMLTextAreaElement;
+    await userEvent.clear(itemField);
+    await userEvent.type(itemField, "{{{{#note}}Broken");
+    const alert = await canvas.findByRole("alert");
+    assertIncludes(alert.textContent ?? "", "Unclosed section", "syntax alert visible");
+
+    await userEvent.click(canvas.getByRole("switch", { name: "Outlines" }));
+    assertText(
+      canvas.getByRole("switch", { name: "Outlines" }).getAttribute("aria-checked") ?? "",
+      "true",
+      "outlines toggled back on with invalid draft",
+    );
+    assertText(itemField.value, "{{#note}}Broken", "invalid draft preserved after outlines toggle");
+    await canvas.findByRole("alert");
+  },
+};
+
+/** Only the rendered Saved grab on the active page shows the one-click Edit button. */
+export const OpenGrabActions: Story = {
+  args: {
+    activePageUrl: "http://localhost:5173/checkout",
+    renderedGrabIds: [sampleGrabs[0]!.id, "4f1c2b7e-0000-4000-8000-000000000099"],
+    grabs: [
+      sampleGrabs[0]!,
+      {
+        ...sampleGrabs[0]!,
+        id: "4f1c2b7e-0000-4000-8000-000000000004",
+        createdAt: Date.UTC(2026, 9, 27, 10, 4),
+        note: "Hidden modal element not currently rendered",
+      },
+      {
+        ...sampleGrabs[2]!,
+        id: "4f1c2b7e-0000-4000-8000-000000000005",
+        createdAt: Date.UTC(2026, 9, 27, 10, 3),
+        note: "Saved grab on another page",
+        archivedAt: undefined,
+      },
+      {
+        ...sampleGrabs[0]!,
+        id: "4f1c2b7e-0000-4000-8000-000000000099",
+        createdAt: Date.UTC(2026, 9, 27, 9, 45),
+        note: "Archived grab on the same page",
+        archivedAt: Date.UTC(2026, 9, 27, 9, 55),
+      },
+    ],
+  },
+};
+
+/** Clicking Edit when the element can't be opened shows a footer error and keeps grabs and selection. */
+export const OpenGrabFails: Story = {
+  args: {
+    activePageUrl: "http://localhost:5173/checkout",
+    renderedGrabIds: [sampleGrabs[0]!.id],
+    failOpenGrab: true,
+  },
+};
