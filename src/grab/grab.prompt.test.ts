@@ -34,6 +34,15 @@ test("pairs each grab's note, identity, and boundaries in plain text", () => {
   expect(prompt).toContain(
     [
       "## Grab 1",
+      "Note: (none)",
+      "Page: Button – Primary ⋅ Storybook <http://localhost:6006/?path=/story/button--primary>",
+      'Element: <span role="img" aria-label="Close">',
+      "DOM locator: /html[1]/body[1]/div[1]/iframe[1] » frame /html[1]/body[1]/my-dialog[1] » shadow-root /div[1]/span[1]",
+    ].join("\n"),
+  );
+  expect(prompt).toContain(
+    [
+      "## Grab 2",
       "Note: Make this button match the secondary style",
       "Page: Checkout · Acme <http://localhost:5173/checkout>",
       'Element: <button class="btn btn-primary"> "Place order"',
@@ -41,21 +50,39 @@ test("pairs each grab's note, identity, and boundaries in plain text", () => {
       "DOM locator: /html[1]/body[1]/main[1]/form[1]/button[2]",
     ].join("\n"),
   );
-  expect(prompt).toContain(
-    [
-      "## Grab 2",
-      "Note: (none)",
-      "Page: Button – Primary ⋅ Storybook <http://localhost:6006/?path=/story/button--primary>",
-      'Element: <span role="img" aria-label="Close">',
-      "DOM locator: /html[1]/body[1]/div[1]/iframe[1] » frame /html[1]/body[1]/my-dialog[1] » shadow-root /div[1]/span[1]",
-    ].join("\n"),
-  );
 });
 
 test("matches the baseline prompt byte-for-byte with default settings", () => {
-  const expected = baselineGrabPrompt(sampleGrabs);
+  const [button, icon, priceRow] = sampleGrabs;
+  const expected = baselineGrabPrompt([priceRow!, icon!, button!]);
   expect(grabPrompt(sampleGrabs)).toBe(expected);
   expect(grabPrompt(sampleGrabs, DEFAULT_SETTINGS)).toBe(expected);
+});
+
+test("orders grabs by capture time (oldest first) without mutating input", () => {
+  const input = Object.freeze([sampleGrabs[0]!, sampleGrabs[1]!, sampleGrabs[2]!]);
+  const snapshot = [...input];
+  const prompt = grabPrompt(input);
+
+  expect(prompt.indexOf("PriceRow")).toBeLessThan(prompt.indexOf("Close"));
+  expect(prompt.indexOf("Close")).toBeLessThan(prompt.indexOf("Place order"));
+  expect(input).toEqual(snapshot);
+});
+
+test("preserves input order when capture timestamps match", () => {
+  const createdAt = Date.UTC(2026, 9, 27, 10, 0);
+  const first: Grab = { ...sampleGrabs[0]!, createdAt, note: "First captured" };
+  const second: Grab = { ...sampleGrabs[1]!, createdAt, note: "Second captured" };
+  const customSettings = {
+    wrapperTemplate: "{{grabs}}",
+    itemTemplate: "{{index}}: {{note}}",
+    archiveOnCopy: false,
+    showOutlines: true,
+  };
+
+  const defaultPrompt = grabPrompt([first, second]);
+  expect(defaultPrompt.indexOf("First captured")).toBeLessThan(defaultPrompt.indexOf("Second captured"));
+  expect(grabPrompt([first, second], customSettings)).toBe("1: First captured\n\n2: Second captured");
 });
 
 test("trims whitespace-only notes and falls back for untitled pages", () => {
@@ -91,7 +118,7 @@ test("renders custom templates and falls back to defaults on invalid syntax", ()
     archiveOnCopy: false,
     showOutlines: true,
   });
-  expect(custom).toBe("2 grabs:\n1: <button> btn btn-primary ()\n\n2: <span>  (Close)");
+  expect(custom).toBe("2 grabs:\n1: <span>  (Close)\n\n2: <button> btn btn-primary ()");
 
   const fallback = grabPrompt([button!, icon!], {
     wrapperTemplate: "{{#grabs}}",
@@ -99,7 +126,7 @@ test("renders custom templates and falls back to defaults on invalid syntax", ()
     archiveOnCopy: true,
     showOutlines: true,
   });
-  expect(fallback).toBe(baselineGrabPrompt([button!, icon!]));
+  expect(fallback).toBe(baselineGrabPrompt([icon!, button!]));
 });
 
 test("older grabs decode without screenshot fields", () => {

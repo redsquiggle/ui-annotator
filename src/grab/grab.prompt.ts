@@ -29,20 +29,21 @@ export const buildGrabView = (grab: Grab, index: number) => ({
   locator: describeLocator(grab.locator),
 });
 
-/** Plain-text context for a coding agent. */
+/** Plain-text context for a coding agent, ordered by capture time (oldest first). */
 export const grabPrompt = (grabs: ReadonlyArray<Grab>, settings: Settings = DEFAULT_SETTINGS) => {
+  const ordered = grabs.toSorted((a, b) => a.createdAt - b.createdAt);
   const renderOrFallback = (template: string, view: object, fallback: string) =>
     renderMustache(template, view).pipe(
       Effect.catch(() => renderMustache(fallback, view)),
       Effect.orDie,
       Effect.runSync,
     );
-  const items = grabs.map((grab, index) =>
+  const items = ordered.map((grab, index) =>
     renderOrFallback(settings.itemTemplate, buildGrabView(grab, index), DEFAULT_SETTINGS.itemTemplate),
   );
   return renderOrFallback(
     settings.wrapperTemplate,
-    { grabs: items.join("\n\n"), count: grabs.length },
+    { grabs: items.join("\n\n"), count: ordered.length },
     DEFAULT_SETTINGS.wrapperTemplate,
   );
 };
