@@ -9,9 +9,13 @@ import {
   frameViewportOffset,
   inaccessibleFrameShields,
   isDocumentMountable,
+  isElementRendered,
   isInsideOpenAutoPopover,
+  locate,
   probeAttribute,
+  resolveLocator,
   saveGrab,
+  scrollElementIntoView,
 } from "./content.dom.ts";
 
 const withGlobals = async (overrides: Record<string, unknown>, run: () => Promise<void>) => {
@@ -607,4 +611,224 @@ test("inaccessibleFrameShields follows open, closed, wrapped, forwarded, and fra
       expect(outerFwdSlot.localName).toBe("slot");
     },
   );
+});
+
+type TreeNode = {
+  nodeType: number;
+  localName: string;
+  namespaceURI: string;
+  parentElement: TreeNode | null;
+  parentNode: TreeNode | TreeRoot | null;
+  children: Array<TreeNode>;
+  ownerDocument: TreeRoot;
+  isConnected: boolean;
+  shadow?: TreeRoot;
+  contentDocument?: TreeRoot | null;
+  getRootNode: () => TreeRoot;
+  getBoundingClientRect: () => { left: number; top: number; width: number; height: number };
+  scrollIntoView: (options?: ScrollIntoViewOptions) => void;
+};
+
+type TreeRoot = {
+  nodeType: number;
+  host?: TreeNode;
+  children: Array<TreeNode>;
+  documentElement?: TreeNode;
+  defaultView?: { frameElement: TreeNode | null; getComputedStyle?: (el: unknown) => { display: string; visibility: string } } | null;
+  ownerDocument?: TreeRoot | null;
+  evaluate?: (xpath: string, context: unknown, resolver: null, type: number, result: null) => { singleNodeValue: unknown };
+};
+
+const XHTML_NS = "http://www.w3.org/1999/xhtml";
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+const makeTreeDoc = (frameElement: TreeNode | null = null): TreeRoot => ({
+  nodeType: 9,
+  children: [],
+  defaultView: { frameElement },
+  ownerDocument: null,
+});
+
+const makeTreeNode = (
+  doc: TreeRoot,
+  localName: string,
+  parent: TreeNode | TreeRoot,
+  options: {
+    namespaceURI?: string;
+    isConnected?: boolean;
+    rect?: { left: number; top: number; width: number; height: number };
+    contentDocument?: TreeRoot | null;
+    scrolled?: Array<{ node: string; options: ScrollIntoViewOptions | undefined }>;
+  } = {},
+): TreeNode => {
+  const isRoot = parent.nodeType === 9 || parent.nodeType === 11;
+  const node: TreeNode = {
+    nodeType: 1,
+    localName,
+    namespaceURI: options.namespaceURI ?? XHTML_NS,
+    parentElement: isRoot ? null : (parent as TreeNode),
+    parentNode: parent,
+    children: [],
+    ownerDocument: doc,
+    isConnected: options.isConnected ?? true,
+    contentDocument: options.contentDocument,
+    getRootNode: () => {
+      let cursor: TreeNode | TreeRoot = parent;
+      while (cursor.nodeType === 1) cursor = (cursor as TreeNode).parentNode!;
+      return cursor;
+    },
+    getBoundingClientRect: () => options.rect ?? { left: 0, top: 0, width: 100, height: 40 },
+    scrollIntoView: (scrollOptions) => {
+      options.scrolled?.push({ node: localName, options: scrollOptions });
+    },
+  };
+  parent.children.push(node);
+  if (parent.nodeType === 9) {
+    const root = parent as TreeRoot;
+    if (!root.documentElement) root.documentElement = node;
+  }
+  return node;
+};
+
+const attachTreeShadow = (doc: TreeRoot, host: TreeNode): TreeRoot => {
+  const shadow: TreeRoot = {
+    nodeType: 11,
+    host,
+    children: [],
+    ownerDocument: doc,
+  };
+  host.shadow = shadow;
+  return shadow;
+};
+
+test("resolveLocator resolves document, SVG local-name, same-origin frame, and open/closed shadow-root hops", async () => {
+  const topDoc = makeTreeDoc();
+  const html = makeTreeNode(topDoc, "html", topDoc);
+  const body = makeTreeNode(topDoc, "body", html);
+  const main = makeTreeNode(topDoc, "main", body);
+  makeTreeNode(topDoc, "button", main);
+  const secondButton = makeTreeNode(topDoc, "button", main);
+  const svg = makeTreeNode(topDoc, "svg", main, { namespaceURI: SVG_NS });
+  makeTreeNode(topDoc, "path", svg, { namespaceURI: SVG_NS });
+  const secondPath = makeTreeNode(topDoc, "path", svg, { namespaceURI: SVG_NS });
+
+  // Same-origin iframe containing a shadow host with nested SVG element.
+  const frameDoc = makeTreeDoc();
+  const iframe = makeTreeNode(topDoc, "iframe", body, { contentDocument: frameDoc });
+  frameDoc.defaultView = { frameElement: iframe };
+  const frameHtml = makeTreeNode(frameDoc, "html", frameDoc);
+  const frameBody = makeTreeNode(frameDoc, "body", frameHtml);
+  const host = makeTreeNode(frameDoc, "my-card", frameBody);
+  const closedShadow = attachTreeShadow(frameDoc, host);
+  const shadowWrap = makeTreeNode(frameDoc, "div", closedShadow);
+  const shadowSvg = makeTreeNode(frameDoc, "svg", shadowWrap, { namespaceURI: SVG_NS });
+  const shadowCircle = makeTreeNode(frameDoc, "circle", shadowSvg, { namespaceURI: SVG_NS });
+
+  await withGlobals(
+    {
+      chrome: {
+        dom: {
+          openOrClosedShadowRoot: (element: TreeNode) => element.shadow ?? null,
+        },
+      },
+    },
+    async () => {
+      const topButtonHops = locate(secondButton as unknown as Element).hops;
+      expect(resolveLocator(topButtonHops, topDoc as unknown as Document)).toBe(secondButton as unknown as Element);
+
+      const svgHops = locate(secondPath as unknown as Element).hops;
+      expect(svgHops[0]?.xpath).toContain('*[local-name()="svg"][1]/*[local-name()="path"][2]');
+      expect(resolveLocator(svgHops, topDoc as unknown as Document)).toBe(secondPath as unknown as Element);
+
+      const deepHops = locate(shadowCircle as unknown as Element).hops;
+      expect(deepHops.map((h) => h.root)).toEqual(["document", "frame", "shadow-root"]);
+      expect(resolveLocator(deepHops, topDoc as unknown as Document)).toBe(shadowCircle as unknown as Element);
+
+      // Empty, invalid root, missing element, and cross-origin frame all return null.
+      expect(resolveLocator([], topDoc as unknown as Document)).toBeNull();
+      expect(resolveLocator([{ root: "frame", xpath: "/html[1]" }], topDoc as unknown as Document)).toBeNull();
+      expect(
+        resolveLocator([{ root: "document", xpath: "/html[1]/body[1]/main[1]/button[9]" }], topDoc as unknown as Document),
+      ).toBeNull();
+      const crossOriginFrame = makeTreeNode(topDoc, "iframe", body, { contentDocument: null });
+      const crossOriginHops = [
+        ...locate(crossOriginFrame as unknown as Element).hops,
+        { root: "frame" as const, xpath: "/html[1]/body[1]/p[1]" },
+      ];
+      expect(resolveLocator(crossOriginHops, topDoc as unknown as Document)).toBeNull();
+
+      // Non-simple document XPath falls back to document.evaluate.
+      topDoc.evaluate = (xpath) => ({
+        singleNodeValue: xpath === "//button[@id='second']" ? secondButton : null,
+      });
+      expect(
+        resolveLocator([{ root: "document", xpath: "//button[@id='second']" }], topDoc as unknown as Document),
+      ).toBe(secondButton as unknown as Element);
+    },
+  );
+});
+
+test("isElementRendered checks connection, display, visibility, size, and enclosing frames", async () => {
+  const styles = new Map<unknown, { display: string; visibility: string }>();
+  const topDoc = makeTreeDoc();
+  const body = makeTreeNode(topDoc, "body", topDoc);
+
+  const visible = makeTreeNode(topDoc, "button", body, { rect: { left: 10, top: 20, width: 80, height: 32 } });
+  const offscreen = makeTreeNode(topDoc, "button", body, { rect: { left: -400, top: 3200, width: 80, height: 32 } });
+  const disconnected = makeTreeNode(topDoc, "button", body, { isConnected: false });
+  const displayNone = makeTreeNode(topDoc, "div", body);
+  styles.set(displayNone, { display: "none", visibility: "visible" });
+  const visibilityHidden = makeTreeNode(topDoc, "div", body);
+  styles.set(visibilityHidden, { display: "block", visibility: "hidden" });
+  const zeroWidth = makeTreeNode(topDoc, "div", body, { rect: { left: 0, top: 0, width: 0, height: 24 } });
+  const zeroHeight = makeTreeNode(topDoc, "div", body, { rect: { left: 0, top: 0, width: 24, height: 0 } });
+
+  const frameDoc = makeTreeDoc();
+  const hiddenFrame = makeTreeNode(topDoc, "iframe", body, {
+    contentDocument: frameDoc,
+    rect: { left: 0, top: 0, width: 300, height: 200 },
+  });
+  frameDoc.defaultView = { frameElement: hiddenFrame };
+  const frameEl = makeTreeNode(frameDoc, "button", frameDoc, { rect: { left: 5, top: 5, width: 60, height: 24 } });
+
+  await withGlobals(
+    {
+      getComputedStyle: (el: unknown) => styles.get(el) ?? { display: "block", visibility: "visible" },
+    },
+    async () => {
+      expect(isElementRendered(visible as unknown as Element)).toBe(true);
+      expect(isElementRendered(offscreen as unknown as Element)).toBe(true);
+      expect(isElementRendered(disconnected as unknown as Element)).toBe(false);
+      expect(isElementRendered(displayNone as unknown as Element)).toBe(false);
+      expect(isElementRendered(visibilityHidden as unknown as Element)).toBe(false);
+      expect(isElementRendered(zeroWidth as unknown as Element)).toBe(false);
+      expect(isElementRendered(zeroHeight as unknown as Element)).toBe(false);
+
+      expect(isElementRendered(frameEl as unknown as Element)).toBe(true);
+      styles.set(hiddenFrame, { display: "none", visibility: "visible" });
+      expect(isElementRendered(frameEl as unknown as Element)).toBe(false);
+    },
+  );
+});
+
+test("scrollElementIntoView scrolls enclosing same-origin frames outermost-first and skips disconnected nodes", () => {
+  const scrolled: Array<{ node: string; options: ScrollIntoViewOptions | undefined }> = [];
+  const topDoc = makeTreeDoc();
+  const outerDoc = makeTreeDoc();
+  const outerFrame = makeTreeNode(topDoc, "iframe", topDoc, { contentDocument: outerDoc, scrolled });
+  outerDoc.defaultView = { frameElement: outerFrame };
+
+  const innerDoc = makeTreeDoc();
+  const innerFrame = makeTreeNode(outerDoc, "frame", outerDoc, { contentDocument: innerDoc, scrolled });
+  innerDoc.defaultView = { frameElement: innerFrame };
+
+  const target = makeTreeNode(innerDoc, "button", innerDoc, { scrolled });
+  scrollElementIntoView(target as unknown as Element);
+  expect(scrolled.map((entry) => entry.node)).toEqual(["iframe", "frame", "button"]);
+  expect(scrolled.every((entry) => entry.options?.block === "center" && entry.options?.inline === "nearest")).toBe(true);
+
+  scrolled.length = 0;
+  const detached = makeTreeNode(topDoc, "div", topDoc, { isConnected: false, scrolled });
+  scrollElementIntoView(detached as unknown as Element);
+  expect(scrolled).toEqual([]);
 });

@@ -465,6 +465,150 @@ export const locate = (element: Element) => {
   return { hops, hosts };
 };
 
+const safeFrameDocument = (element: Element): Document | null => {
+  try {
+    const inner = frameDocument(element);
+    return inner && inner !== element.ownerDocument ? inner : null;
+  } catch {
+    return null;
+  }
+};
+
+type LocatorStep = { readonly name: string; readonly index: number };
+
+const LOCATOR_STEP =
+  /^(?:\*\[local-name\(\)=(?:"([^"]+)"|'([^']+)')\]|([a-zA-Z][\w.:-]*))(?:\[([1-9]\d*)\])?$/;
+
+const parseLocatorSteps = (xpath: string): Array<LocatorStep> | null => {
+  if (!xpath.startsWith("/") || xpath.startsWith("//")) return null;
+  const parts = xpath.slice(1).split("/");
+  if (parts.length === 0) return null;
+  const steps: Array<LocatorStep> = [];
+  for (const part of parts) {
+    const match = LOCATOR_STEP.exec(part);
+    if (!match) return null;
+    const name = match[1] ?? match[2] ?? match[3];
+    if (!name) return null;
+    steps.push({ name, index: match[4] ? Number.parseInt(match[4], 10) : 1 });
+  }
+  return steps;
+};
+
+const walkLocatorSteps = (
+  scope: Document | ShadowRoot,
+  steps: ReadonlyArray<LocatorStep>,
+): Element | null => {
+  let children: ArrayLike<Element> | undefined = (scope as { children?: ArrayLike<Element> }).children;
+  if (!children && scope.nodeType === 9) {
+    const docEl = (scope as Document).documentElement;
+    children = docEl ? [docEl] : [];
+  }
+  if (!children) return null;
+  let current: Element | null = null;
+  for (const step of steps) {
+    let seen = 0;
+    let matched: Element | null = null;
+    for (let i = 0; i < children.length; i++) {
+      const child: Element | undefined = children[i];
+      if (!child || child.localName !== step.name) continue;
+      seen += 1;
+      if (seen === step.index) {
+        matched = child;
+        break;
+      }
+    }
+    if (!matched) return null;
+    current = matched;
+    children = current.children;
+  }
+  return current;
+};
+
+const evaluateDocumentXPath = (doc: Document, xpath: string): Element | null => {
+  if (typeof doc.evaluate !== "function") return null;
+  try {
+    const result = doc.evaluate(xpath, doc, null, 9, null);
+    const node = result.singleNodeValue;
+    return node && node.nodeType === 1 ? (node as Element) : null;
+  } catch {
+    return null;
+  }
+};
+
+const queryHop = (
+  scope: Document | ShadowRoot,
+  xpath: string,
+  isShadow: boolean,
+): Element | null => {
+  const steps = parseLocatorSteps(xpath);
+  if (steps) return walkLocatorSteps(scope, steps);
+  if (isShadow) return null;
+  return evaluateDocumentXPath(scope as Document, xpath);
+};
+
+/** Resolves locator hops produced by {@link locate} across same-origin frames and open/closed shadow roots. */
+export const resolveLocator = (
+  hops: ReadonlyArray<LocatorHop>,
+  root: Document = document,
+): Element | null => {
+  if (hops.length === 0) return null;
+  let current: Element | null = null;
+  for (let i = 0; i < hops.length; i++) {
+    const hop = hops[i]!;
+    let scope: Document | ShadowRoot | null;
+    if (i === 0) {
+      if (hop.root !== "document") return null;
+      scope = root;
+    } else if (!current) {
+      return null;
+    } else if (hop.root === "frame") {
+      scope = safeFrameDocument(current);
+    } else if (hop.root === "shadow-root") {
+      scope = shadowOf(current);
+    } else {
+      return null;
+    }
+    if (!scope) return null;
+    current = queryHop(scope, hop.xpath, hop.root === "shadow-root");
+    if (!current) return null;
+  }
+  return current;
+};
+
+/**
+ * Whether `element` is connected with a visible, non-zero layout box (including off-screen
+ * elements that can be scrolled to), checking enclosing same-origin frames as well.
+ */
+export const isElementRendered = (element: Element): boolean => {
+  for (let current: Element | null = element; current; current = frameOf(current.ownerDocument)) {
+    if (!current.isConnected) return false;
+    const view = current.ownerDocument.defaultView;
+    const style = view?.getComputedStyle ? view.getComputedStyle(current) : getComputedStyle(current);
+    if (
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.visibility === "collapse"
+    ) {
+      return false;
+    }
+    const rect = current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+  }
+  return true;
+};
+
+/** Scrolls enclosing same-origin frames (outermost first) and `element` into view. */
+export const scrollElementIntoView = (element: Element): void => {
+  if (!element.isConnected) return;
+  const chain: Array<Element> = [];
+  for (let current: Element | null = element; current; current = frameOf(current.ownerDocument)) {
+    chain.unshift(current);
+  }
+  for (const node of chain) {
+    node.scrollIntoView?.({ block: "center", inline: "nearest" });
+  }
+};
+
 const formFields: Record<string, true> = { input: true, textarea: true, select: true, option: true };
 
 export const summarize = (element: Element): ElementSummary => {
