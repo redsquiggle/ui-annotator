@@ -63,4 +63,28 @@ export const Grab = Schema.Struct({
 });
 export type Grab = typeof Grab.Type;
 
+export const PageAnnotation = Schema.Struct({
+  id: Schema.String,
+  note: Text(2000),
+  locator: Schema.Array(LocatorHop),
+});
+export type PageAnnotation = typeof PageAnnotation.Type;
+
+export const UpdateGrabNoteRequest = Schema.Struct({
+  id: Schema.String,
+  note: Text(2000),
+});
+export type UpdateGrabNoteRequest = typeof UpdateGrabNoteRequest.Type;
+
+export const DeleteGrabRequest = Schema.Struct({ id: Schema.String });
+export type DeleteGrabRequest = typeof DeleteGrabRequest.Type;
+
+export const pageUrlKey = (url: string): string => {
+  const parsed = URL.parse(url);
+  if (!parsed) return url;
+  return parsed.origin === "null"
+    ? `${parsed.protocol}//${parsed.pathname}${parsed.search}`
+    : `${parsed.origin}${parsed.pathname}${parsed.search}`;
+};
+
 export const grabStorageKey = (id: string) => `grab:${id}`;
