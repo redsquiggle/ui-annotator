@@ -623,3 +623,36 @@ test("shortcuts returns toggle-selection and copy-all entries and openShortcuts 
     else Reflect.deleteProperty(globalThis, "chrome");
   }
 });
+
+test("startSelection injects content.js and sends toggle-picker to the active tab", async () => {
+  const calls: Array<unknown> = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      tabs: {
+        query: async () => [{ id: 42 }],
+        sendMessage: async (tabId: number, message: unknown) => {
+          calls.push({ kind: "sendMessage", tabId, message });
+          return { ok: true };
+        },
+      },
+      scripting: {
+        executeScript: async (injection: unknown) => {
+          calls.push({ kind: "executeScript", injection });
+          return [];
+        },
+      },
+    },
+  });
+  try {
+    await Effect.runPromise(chromeCollection.startSelection);
+    expect(calls).toEqual([
+      { kind: "executeScript", injection: { target: { tabId: 42 }, files: ["content.js"] } },
+      { kind: "sendMessage", tabId: 42, message: { type: "toggle-picker" } },
+    ]);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "chrome", previous);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
+});

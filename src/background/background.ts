@@ -1,17 +1,22 @@
-import { Effect, Layer, Option, Schema } from "effect";
+import { Effect, Layer } from "effect";
 
-import { Grab, GrabRequest, grabStorageKey, ReactComponents } from "../grab/grab.models.ts";
-import { attempt, chromeCollection, readGrabs, setWithQuotaCompaction } from "../popup/collection.chrome.layer.ts";
+import { grabStorageKey } from "../grab/grab.models.ts";
+import { attempt, chromeCollection, readGrabs } from "../popup/collection.chrome.layer.ts";
 import { Collection, copyGrabs } from "../popup/collection.service.ts";
 import { originOf } from "../popup/popup.sites.ts";
-import { probeReact } from "./react.probe.ts";
+import { SETTINGS_STORAGE_KEY } from "../settings/settings.models.ts";
+import {
+  deleteGrab,
+  saveGrab,
+  syncAllTabAnnotations,
+  syncTabAnnotations,
+  togglePickerOnTab,
+  updateGrabNote,
+} from "./background.sync.ts";
 
 // Keeps saved notes and page details out of content scripts, which run inside web pages.
 void chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" });
 void chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => undefined);
-
-const decodeRequest = Schema.decodeUnknownSync(GrabRequest);
-const decodeReact = Schema.decodeUnknownOption(ReactComponents);
 
 const offscreenUrl = "src/offscreen/offscreen.html";
 
@@ -67,7 +72,7 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   if (tab?.id === undefined) return;
   if (command === "toggle-selection") {
     try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+      await togglePickerOnTab(tab.id);
     } catch (error) {
       await showError(tab.id, `UI Annotator can't select on this page: ${String(error)}`);
     }
@@ -84,36 +89,22 @@ chrome.commands.onCommand.addListener(async (command, tab) => {
   }
 });
 
-const saveGrab = async (message: unknown, sender: chrome.runtime.MessageSender) => {
-  const tab = sender.tab;
-  if (tab?.id === undefined || sender.frameId !== 0)
-    throw new Error("Grabs can only be saved from a page's top frame.");
-  const request = decodeRequest(message);
+const grabPrefix = grabStorageKey("");
 
-  // Enrichment only: a page without React, or a failed probe, still yields a grab.
-  const probed = await chrome.scripting
-    .executeScript({ target: { tabId: tab.id }, world: "MAIN", func: probeReact, args: [request.probeAttribute] })
-    .then(([result]) => result?.result)
-    .catch(() => undefined);
-  const react = Option.getOrElse(decodeReact(probed), () => []);
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo.status === "complete" || changeInfo.url !== undefined) {
+    void syncTabAnnotations(tabId, changeInfo.url ?? tab.url);
+  }
+});
 
-  const grab: Grab = {
-    id: crypto.randomUUID(),
-    createdAt: Date.now(),
-    note: request.note,
-    page: request.page,
-    element: request.element,
-    locator: request.locator,
-    react,
-  };
-  await setWithQuotaCompaction({ [grabStorageKey(grab.id)]: Schema.encodeSync(Grab)(grab) }).catch(() => {
-    throw new Error("Couldn't save on this device. Try again.");
-  });
-};
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local") return;
+  const relevant = Object.keys(changes).some((key) => key.startsWith(grabPrefix) || key === SETTINGS_STORAGE_KEY);
+  if (relevant) void syncAllTabAnnotations();
+});
 
-chrome.runtime.onMessage.addListener((message: { type?: unknown; request?: unknown }, sender, respond) => {
-  if (message.type !== "grab") return false;
-  saveGrab(message.request, sender).then(
+const respondAsync = (run: () => Promise<void>, respond: (response: unknown) => void) => {
+  run().then(
     () => respond({ ok: true }),
     (error: unknown) =>
       respond({
@@ -122,4 +113,11 @@ chrome.runtime.onMessage.addListener((message: { type?: unknown; request?: unkno
       }),
   );
   return true;
+};
+
+chrome.runtime.onMessage.addListener((message: { type?: unknown; request?: unknown }, sender, respond) => {
+  if (message.type === "grab") return respondAsync(() => saveGrab(message.request, sender), respond);
+  if (message.type === "update-grab-note") return respondAsync(() => updateGrabNote(message.request, sender), respond);
+  if (message.type === "delete-grab") return respondAsync(() => deleteGrab(message.request, sender), respond);
+  return false;
 });

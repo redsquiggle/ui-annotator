@@ -12,6 +12,9 @@ type SavedGrab = {
   locator: Array<{ root: string; xpath: string }>;
 };
 
+type UpdatedGrab = { id: string; note: string };
+type DeletedGrab = { id: string };
+
 const launchBrowser = async () => {
   const executablePath = process.env.CHROME_PATH || (existsSync(systemChromePath) ? systemChromePath : undefined);
   return chromium.launch({
@@ -30,16 +33,67 @@ const installExtensionHarness = async (page: Page) => {
       return root;
     };
     const saved: Array<unknown> = [];
-    (window as unknown as Record<string, unknown>).__savedGrabs = saved;
-    (window as unknown as Record<string, unknown>).__shadowRoot = (el: Element) => roots.get(el) ?? null;
-    (window as unknown as Record<string, unknown>).chrome = {
+    const updated: Array<unknown> = [];
+    const deleted: Array<unknown> = [];
+    const listeners: Array<(message: unknown, sender: unknown, respond: (response?: unknown) => void) => boolean | void> = [];
+    const win = window as unknown as Record<string, unknown>;
+    win.__savedGrabs = saved;
+    win.__updatedGrabs = updated;
+    win.__deletedGrabs = deleted;
+    win.__messageListeners = listeners;
+    win.__failNextUpdate = null;
+    win.__failNextDelete = null;
+    win.__shadowRoot = (el: Element) => roots.get(el) ?? null;
+    win.__dispatchContentCommand = (command: unknown) =>
+      new Promise((resolve) => {
+        let responded = false;
+        const respond = (response?: unknown) => {
+          if (!responded) {
+            responded = true;
+            resolve(response);
+          }
+        };
+        for (const listener of listeners) {
+          const keepOpen = listener(command, { frameId: 0 }, respond);
+          if (!keepOpen && responded) return;
+        }
+        if (!responded) resolve(undefined);
+      });
+    win.chrome = {
       dom: {
         openOrClosedShadowRoot: (el: Element) => roots.get(el) ?? null,
       },
       runtime: {
+        onMessage: {
+          addListener: (listener: (message: unknown, sender: unknown, respond: (response?: unknown) => void) => boolean | void) => {
+            listeners.push(listener);
+          },
+          removeListener: (listener: (message: unknown, sender: unknown, respond: (response?: unknown) => void) => boolean | void) => {
+            const index = listeners.indexOf(listener);
+            if (index !== -1) listeners.splice(index, 1);
+          },
+        },
         sendMessage: async (message: { type?: string; request?: unknown }) => {
           if (message?.type === "grab") {
             saved.push(message.request);
+            return { ok: true };
+          }
+          if (message?.type === "update-grab-note") {
+            if (win.__failNextUpdate) {
+              const err = win.__failNextUpdate;
+              win.__failNextUpdate = null;
+              return { ok: false, message: String(err) };
+            }
+            updated.push(message.request);
+            return { ok: true };
+          }
+          if (message?.type === "delete-grab") {
+            if (win.__failNextDelete) {
+              const err = win.__failNextDelete;
+              win.__failNextDelete = null;
+              return { ok: false, message: String(err) };
+            }
+            deleted.push(message.request);
             return { ok: true };
           }
           return { ok: false, message: "Unexpected message" };
@@ -49,9 +103,27 @@ const installExtensionHarness = async (page: Page) => {
   });
 };
 
-const injectPicker = async (page: Page) => {
+const injectContentScript = async (page: Page) => {
   await page.addScriptTag({ path: contentScriptPath });
-  await page.waitForTimeout(80);
+  await page.waitForTimeout(60);
+};
+
+const dispatchCommand = async <T = { ok: boolean; message?: string; ids?: Array<string> }>(
+  page: Page,
+  command: unknown,
+): Promise<T> => {
+  const result = await page.evaluate(
+    (cmd) => (window as unknown as { __dispatchContentCommand: (c: unknown) => Promise<unknown> }).__dispatchContentCommand(cmd),
+    command,
+  );
+  await page.waitForTimeout(60);
+  return result as T;
+};
+
+const injectPicker = async (page: Page) => {
+  await injectContentScript(page);
+  await dispatchCommand(page, { type: "toggle-picker" });
+  await page.waitForTimeout(20);
 };
 
 const getOverlayState = async (page: Page) =>
@@ -63,16 +135,43 @@ const getOverlayState = async (page: Page) =>
     const form = shadow.querySelector("form");
     const textarea = shadow.querySelector("textarea");
     const saveButton = shadow.querySelector("button[type='submit']");
+    const deleteButton = Array.from(shadow.querySelectorAll("button")).find((btn) => btn.textContent?.trim() === "Delete");
     const dialog = shadow.querySelector("dialog");
     const shieldCount = shadow.querySelectorAll("[data-frame-shield]").length;
     const status = shadow.querySelector("[role='status']");
     const activeEl = shadow.activeElement;
+    const outlines = Array.from(shadow.querySelectorAll<HTMLElement>("[data-annotation-outline]")).map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: el.getAttribute("data-annotation-outline") ?? "",
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+        pointerEvents: getComputedStyle(el).pointerEvents,
+      };
+    });
+    const editButtons = Array.from(shadow.querySelectorAll<HTMLButtonElement>("[data-annotation-edit]")).map((el) => {
+      const r = el.getBoundingClientRect();
+      return {
+        id: el.getAttribute("data-annotation-edit") ?? "",
+        ariaLabel: el.getAttribute("aria-label") ?? "",
+        x: r.x,
+        y: r.y,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+        pointerEvents: getComputedStyle(el).pointerEvents,
+      };
+    });
     return {
       popoverOpen: host.matches(":popover-open"),
       popoverMode: (host as HTMLElement).popover,
       shieldCount,
       hasModalDialog: dialog !== null && dialog.matches(":modal"),
       hasForm: form !== null,
+      formLabel: form?.getAttribute("aria-label") ?? "",
       formText: form?.textContent ?? "",
       textareaValue: textarea?.value ?? "",
       activeTag: activeEl?.localName ?? null,
@@ -80,12 +179,26 @@ const getOverlayState = async (page: Page) =>
       statusText: status?.textContent?.trim() ?? "",
       hintPresent: shadow.textContent?.includes("Click an element") ?? false,
       saveDisabled: saveButton?.disabled ?? false,
+      hasDeleteButton: deleteButton !== undefined,
       hasToast: shadow.textContent?.includes("Grab saved.") ?? false,
+      toastText:
+        Array.from(shadow.querySelectorAll<HTMLElement>("[role='status']"))
+          .map((el) => el.textContent?.trim() ?? "")
+          .filter(Boolean)
+          .join(" ") || "",
+      outlines,
+      editButtons,
     };
   });
 
 const getSavedGrabs = async (page: Page) =>
   page.evaluate(() => (window as unknown as { __savedGrabs: Array<SavedGrab> }).__savedGrabs);
+
+const getUpdatedGrabs = async (page: Page) =>
+  page.evaluate(() => (window as unknown as { __updatedGrabs: Array<UpdatedGrab> }).__updatedGrabs);
+
+const getDeletedGrabs = async (page: Page) =>
+  page.evaluate(() => (window as unknown as { __deletedGrabs: Array<DeletedGrab> }).__deletedGrabs);
 
 const waitForSavedCount = async (page: Page, count: number) => {
   const deadline = Date.now() + 3000;
@@ -1022,6 +1135,326 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
         await page.keyboard.press("Escape");
         await page.waitForTimeout(50);
         expect(await countShieldHosts("closed-modal")).toEqual({ inShadow: 0, inDoc: 0 });
+      },
+    );
+  });
+
+  test("bare injection is idempotent and does not auto-start the picker", async () => {
+    await withPage(
+      "/idempotent-init",
+      `<!doctype html><html><body><button id="target">Click me</button></body></html>`,
+      async (page) => {
+        await injectContentScript(page);
+        await injectContentScript(page);
+        expect(await page.evaluate(() => document.querySelectorAll("ui-annotator").length)).toBe(1);
+        expect(
+          await page.evaluate(() => (window as unknown as { __messageListeners: Array<unknown> }).__messageListeners.length),
+        ).toBe(1);
+        const initial = await getOverlayState(page);
+        expect(initial?.popoverOpen).toBe(false);
+        expect(initial?.hintPresent).toBe(false);
+
+        await dispatchCommand(page, { type: "toggle-picker" });
+        expect((await getOverlayState(page))?.hintPresent).toBe(true);
+
+        await dispatchCommand(page, { type: "toggle-picker" });
+        expect((await getOverlayState(page))?.hintPresent).toBe(false);
+      },
+    );
+  });
+
+  test("persistent outlines are non-blocking, stay in viewport, track scroll/resize/DOM, and hide while picking", async () => {
+    await withPage(
+      "/outlines-tracking",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;height:1600px;">
+          <button id="edge-btn" style="position:fixed;top:0;right:0;width:120px;height:40px;">Edge</button>
+          <button id="main-btn" style="position:absolute;left:120px;top:140px;width:160px;height:44px;">Main</button>
+          <script>
+            window.mainClicks = 0;
+            document.getElementById("main-btn").addEventListener("click", () => window.mainClicks++);
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotations = [
+          {
+            id: "main",
+            note: "Main note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[2]" }],
+          },
+          {
+            id: "edge",
+            note: "Edge note",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+          },
+        ];
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations });
+
+        let state = await getOverlayState(page);
+        expect(state?.popoverOpen).toBe(true);
+        expect(state?.outlines).toHaveLength(2);
+        expect(state?.outlines.every((o) => o.pointerEvents === "none")).toBe(true);
+        expect(state?.editButtons.every((b) => b.pointerEvents === "auto" && b.ariaLabel === "Edit annotation")).toBe(true);
+
+        // Edge button edit icon stays inside viewport bounds.
+        const edgeEdit = state?.editButtons.find((b) => b.id === "edge");
+        expect(edgeEdit).toBeDefined();
+        expect(edgeEdit!.x).toBeGreaterThanOrEqual(0);
+        expect(edgeEdit!.y).toBeGreaterThanOrEqual(0);
+        expect(edgeEdit!.right).toBeLessThanOrEqual(1000);
+        expect(edgeEdit!.bottom).toBeLessThanOrEqual(700);
+
+        // Outlines do not block clicks on the underlying page element.
+        await page.locator("#main-btn").click();
+        expect(await page.evaluate(() => (window as unknown as { mainClicks: number }).mainClicks)).toBe(1);
+
+        // Tracks scrolling.
+        const mainBefore = state!.outlines.find((o) => o.id === "main")!;
+        await page.evaluate(() => window.scrollTo(0, 80));
+        await page.waitForTimeout(80);
+        state = await getOverlayState(page);
+        const mainAfterScroll = state!.outlines.find((o) => o.id === "main")!;
+        expect(Math.round(mainAfterScroll.y)).toBe(Math.round(mainBefore.y - 80));
+
+        // Tracks viewport resize for edge-clamped edit button.
+        await page.setViewportSize({ width: 800, height: 600 });
+        await page.waitForTimeout(80);
+        state = await getOverlayState(page);
+        const edgeResized = state!.editButtons.find((b) => b.id === "edge")!;
+        expect(edgeResized.right).toBeLessThanOrEqual(800);
+
+        // Hides automatically while picking is active and reappears after Escape.
+        await dispatchCommand(page, { type: "toggle-picker" });
+        expect((await getOverlayState(page))?.outlines).toHaveLength(0);
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines).toHaveLength(2);
+
+        // Disappears when element is hidden, reappears when shown, disappears when removed.
+        await page.evaluate(() => {
+          document.getElementById("main-btn")!.style.display = "none";
+        });
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["edge"]);
+
+        await page.evaluate(() => {
+          document.getElementById("main-btn")!.style.display = "block";
+        });
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines).toHaveLength(2);
+
+        await page.evaluate(() => {
+          document.getElementById("main-btn")!.remove();
+        });
+        await page.waitForTimeout(80);
+        expect((await getOverlayState(page))?.outlines.map((o) => o.id)).toEqual(["edge"]);
+
+        // Disabling showOutlines clears outlines and demotes host.
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: false, annotations });
+        state = await getOverlayState(page);
+        expect(state?.outlines).toHaveLength(0);
+        expect(state?.popoverOpen).toBe(false);
+      },
+    );
+  });
+
+  test("outline edit button supports cancel (Esc), note update, and immediate delete with toast", async () => {
+    await withPage(
+      "/outline-edit-delete",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:80px;">
+          <button id="edit-target" style="padding:12px 18px;">Target Button</button>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectContentScript(page);
+        const annotation = {
+          id: "grab-1",
+          note: "Initial note",
+          locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+        };
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: true, annotations: [annotation] });
+
+        const clickEditButton = async () => {
+          const box = await getShadowBox(page, "[data-annotation-edit='grab-1']");
+          await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+          await page.waitForTimeout(80);
+        };
+
+        // 1. Open edit dialog, verify pre-filled note and Delete button, cancel with Escape.
+        await clickEditButton();
+        let state = await getOverlayState(page);
+        expect(state?.hasForm).toBe(true);
+        expect(state?.formLabel).toBe("Edit this grab's note");
+        expect(state?.textareaValue).toBe("Initial note");
+        expect(state?.hasDeleteButton).toBe(true);
+        expect(state?.outlines).toHaveLength(0);
+
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+        expect(await getUpdatedGrabs(page)).toEqual([]);
+        expect(await getDeletedGrabs(page)).toEqual([]);
+        expect((await getOverlayState(page))?.outlines).toHaveLength(1);
+
+        // 2. Re-open, update note, submit -> persists update-grab-note and updates cached note.
+        await clickEditButton();
+        await page.keyboard.press("ControlOrMeta+a");
+        await page.keyboard.type("Updated note");
+        const saveBox = await getShadowBox(page, "button[type='submit']");
+        await page.mouse.click(saveBox.x + saveBox.width / 2, saveBox.y + saveBox.height / 2);
+        await page.waitForTimeout(80);
+
+        expect(await getUpdatedGrabs(page)).toEqual([{ id: "grab-1", note: "Updated note" }]);
+        state = await getOverlayState(page);
+        expect(state?.hasForm).toBe(false);
+        expect(state?.toastText).toContain("Note updated.");
+        expect(state?.outlines).toHaveLength(1);
+
+        // 3. Re-open shows updated note; clicking Delete removes immediately without extra modal.
+        await clickEditButton();
+        expect((await getOverlayState(page))?.textareaValue).toBe("Updated note");
+
+        const deleteBox = await page.evaluate(() => {
+          const host = document.querySelector("ui-annotator")!;
+          const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+          const btn = Array.from(shadow.querySelectorAll("button")).find((el) => el.textContent?.trim() === "Delete")!;
+          const r = btn.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        });
+        await page.mouse.click(deleteBox.x + deleteBox.width / 2, deleteBox.y + deleteBox.height / 2);
+        await page.waitForTimeout(80);
+
+        expect(await getDeletedGrabs(page)).toEqual([{ id: "grab-1" }]);
+        state = await getOverlayState(page);
+        expect(state?.hasForm).toBe(false);
+        expect(state?.outlines).toHaveLength(0);
+        expect(state?.toastText).toContain("Grab deleted.");
+      },
+    );
+  });
+
+  test("open-grab-editor scrolls off-screen and nested same-origin frame elements into view even when showOutlines is false", async () => {
+    pages.set(
+      "/editor-frame-inner",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:12px;">
+          <div style="height:600px;"></div>
+          <button id="deep-btn" style="padding:10px 14px;">Deep Frame Button</button>
+        </body>
+      </html>`,
+    );
+
+    await withPage(
+      "/open-grab-editor",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:20px;">
+          <div style="height:1200px;"></div>
+          <button id="offscreen-btn" style="padding:10px 14px;">Offscreen Button</button>
+          <div style="height:800px;"></div>
+          <iframe id="nested-frame" src="/editor-frame-inner" style="width:280px;height:140px;border:2px solid #333;"></iframe>
+        </body>
+      </html>`,
+      async (page) => {
+        await page.locator("#nested-frame").waitFor();
+        await page.waitForTimeout(100);
+        await injectContentScript(page);
+        await dispatchCommand(page, { type: "sync-annotations", showOutlines: false, annotations: [] });
+
+        // 1. Off-screen top-level element.
+        const topResult = await dispatchCommand(page, {
+          type: "open-grab-editor",
+          annotation: {
+            id: "offscreen-1",
+            note: "Scroll to me",
+            locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }],
+          },
+        });
+        expect(topResult.ok).toBe(true);
+        const topState = await getOverlayState(page);
+        expect(topState?.hasForm).toBe(true);
+        expect(topState?.formText).toContain("button#offscreen-btn");
+        expect(topState?.textareaValue).toBe("Scroll to me");
+        expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(500);
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(60);
+
+        // 2. Nested same-origin iframe element.
+        const frameResult = await dispatchCommand(page, {
+          type: "open-grab-editor",
+          annotation: {
+            id: "frame-1",
+            note: "Inside frame",
+            locator: [
+              { root: "document", xpath: "/html[1]/body[1]/iframe[1]" },
+              { root: "frame", xpath: "/html[1]/body[1]/button[1]" },
+            ],
+          },
+        });
+        expect(frameResult.ok).toBe(true);
+        const frameState = await getOverlayState(page);
+        expect(frameState?.hasForm).toBe(true);
+        expect(frameState?.formText).toContain("button#deep-btn");
+        expect(frameState?.textareaValue).toBe("Inside frame");
+        expect(
+          await page.frameLocator("#nested-frame").locator("body").evaluate(() => window.scrollY),
+        ).toBeGreaterThan(200);
+      },
+    );
+  });
+
+  test("probe-grabs returns only IDs whose elements resolve and pass isElementRendered", async () => {
+    pages.set(
+      "/probe-frame-inner",
+      `<!doctype html>
+      <html><body><button id="frame-visible">Visible</button></body></html>`,
+    );
+
+    await withPage(
+      "/probe-grabs",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:20px;">
+          <button id="visible">Visible</button>
+          <button id="hidden-display" style="display:none;">Hidden</button>
+          <button id="hidden-vis" style="visibility:hidden;">Invisible</button>
+          <div id="zero-box" style="width:0;height:0;"></div>
+          <div style="height:1400px;"></div>
+          <button id="offscreen">Offscreen</button>
+          <iframe id="probe-frame" src="/probe-frame-inner" style="width:200px;height:80px;"></iframe>
+        </body>
+      </html>`,
+      async (page) => {
+        await page.locator("#probe-frame").waitFor();
+        await page.waitForTimeout(100);
+        await injectContentScript(page);
+
+        const result = await dispatchCommand<{ ok: boolean; ids: Array<string> }>(page, {
+          type: "probe-grabs",
+          annotations: [
+            { id: "visible", locator: [{ root: "document", xpath: "/html[1]/body[1]/button[1]" }] },
+            { id: "hidden-display", locator: [{ root: "document", xpath: "/html[1]/body[1]/button[2]" }] },
+            { id: "hidden-vis", locator: [{ root: "document", xpath: "/html[1]/body[1]/button[3]" }] },
+            { id: "zero-box", locator: [{ root: "document", xpath: "/html[1]/body[1]/div[1]" }] },
+            { id: "offscreen", locator: [{ root: "document", xpath: "/html[1]/body[1]/button[4]" }] },
+            {
+              id: "frame-visible",
+              locator: [
+                { root: "document", xpath: "/html[1]/body[1]/iframe[1]" },
+                { root: "frame", xpath: "/html[1]/body[1]/button[1]" },
+              ],
+            },
+            { id: "missing", locator: [{ root: "document", xpath: "/html[1]/body[1]/section[9]" }] },
+          ],
+        });
+
+        expect(result.ok).toBe(true);
+        expect(result.ids).toEqual(["visible", "offscreen", "frame-visible"]);
       },
     );
   });

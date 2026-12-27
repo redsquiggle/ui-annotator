@@ -6,7 +6,15 @@ import "./overlay.css";
 import type { Rect } from "../grab/grab.models.ts";
 import type { BoxModel, Edges } from "./content.dom.ts";
 
+const verdigris = "oklch(48% 0.07 188)";
+const verdigrisHover = "oklch(41% 0.08 188)";
+const verdigrisOutline = "oklch(48% 0.07 188 / 0.78)";
+const danger = "#b91c1c";
+const dangerBorder = "#fca5a5";
+const dangerHover = "#fef2f2";
 const accent = "#2563eb";
+const editButtonSize = 24;
+const editEdgeMargin = 4;
 const font = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 // The tooltip and note panel follow these boxes with CSS anchor positioning. Each tries below or
 // above, then the other side, and finally pins itself inside the viewport (overlay.css).
@@ -87,10 +95,47 @@ const styles = stylex.create({
     boxSizing: "border-box",
     borderWidth: 2,
     borderStyle: "solid",
-    borderColor: "oklch(48% 0.07 188)",
+    borderColor: verdigris,
     borderRadius: 8,
     boxShadow: "0 0 0 4px oklch(80% 0.05 188 / 0.35)",
     anchorName: selectedAnchor,
+  }),
+  // Quieter persistent outline for saved grabs while browsing the page.
+  annotationOutline: (rect: Rect) => ({
+    position: "fixed",
+    left: rect.x - 3,
+    top: rect.y - 3,
+    width: rect.width + 6,
+    height: rect.height + 6,
+    pointerEvents: "none",
+    boxSizing: "border-box",
+    borderWidth: 2,
+    borderStyle: "solid",
+    borderColor: verdigrisOutline,
+    borderRadius: 6,
+    boxShadow: "0 0 0 1px oklch(100% 0 0 / 0.75)",
+  }),
+  annotationEditButton: (rect: Rect) => ({
+    position: "fixed",
+    left: `clamp(${editEdgeMargin}px, ${rect.x + rect.width + 3 - editButtonSize / 2}px, calc(100vw - ${editButtonSize + editEdgeMargin}px))`,
+    top: `clamp(${editEdgeMargin}px, ${rect.y - 3 - editButtonSize / 2}px, calc(100vh - ${editButtonSize + editEdgeMargin}px))`,
+    width: editButtonSize,
+    height: editButtonSize,
+    padding: 0,
+    display: "grid",
+    placeItems: "center",
+    pointerEvents: "auto",
+    boxSizing: "border-box",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "oklch(100% 0 0 / 0.85)",
+    borderRadius: 999,
+    backgroundColor: { default: verdigris, ":hover": verdigrisHover },
+    color: "white",
+    boxShadow: "0 1px 4px rgb(0 0 0 / 0.28)",
+    cursor: "pointer",
+    outline: { default: "none", ":focus-visible": `2px solid ${accent}` },
+    outlineOffset: 2,
   }),
   tooltip: {
     position: "fixed",
@@ -185,6 +230,13 @@ const styles = stylex.create({
     outlineOffset: 2,
   },
   primary: { backgroundColor: accent, borderColor: accent, color: "white" },
+  danger: {
+    marginRight: "auto",
+    color: danger,
+    borderColor: dangerBorder,
+    backgroundColor: { default: "white", ":hover": dangerHover },
+    outline: { default: "none", ":focus-visible": `2px solid ${danger}` },
+  },
   toast: {
     position: "fixed",
     bottom: 16,
@@ -222,6 +274,42 @@ export const Inspect = ({ rect, box, name, size }: { rect: Rect; box: BoxModel; 
 
 export const Selection = ({ rect }: { rect: Rect }) => <div {...stylex.props(styles.selection(rect))} />;
 
+export const AnnotationOutline = ({
+  id,
+  rect,
+  onEdit,
+}: {
+  readonly id: string;
+  readonly rect: Rect;
+  readonly onEdit: (id: string) => void;
+}) => (
+  <>
+    <div data-annotation-outline={id} {...stylex.props(styles.annotationOutline(rect))} />
+    <button
+      type="button"
+      data-annotation-edit={id}
+      aria-label="Edit annotation"
+      title="Edit annotation"
+      {...stylex.props(styles.annotationEditButton(rect))}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation();
+        onEdit(id);
+      }}
+    >
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path
+          d="M11.6 2.1a1.5 1.5 0 0 1 2.1 2.1l-8.1 8.1-3 .7.7-3 8.3-7.9Z"
+          stroke="currentColor"
+          strokeWidth="1.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      </svg>
+    </button>
+  </>
+);
+
 export const PickerHint = () => (
   <div {...stylex.props(styles.hint)}>Click an element, or use arrow keys and Enter. Esc exits.</div>
 );
@@ -233,17 +321,34 @@ export const Toast = ({ message }: { message: string }) => (
 export type NotePanelProps = {
   readonly name: string;
   readonly size: string;
-  /** Keep the form mounted but hidden during saving, so a failed save preserves the draft. */
+  /** Keep the form mounted but hidden during saving or deleting, so a failure preserves the draft. */
   readonly saving: boolean;
+  readonly deleting?: boolean | undefined;
   readonly error?: string | undefined;
+  readonly mode?: "create" | "edit" | undefined;
+  readonly initialNote?: string | undefined;
   readonly onSave: (note: string) => void;
+  readonly onDelete?: (() => void) | undefined;
   readonly onCancel: () => void;
 };
 
-export const NotePanel = ({ name, size, saving, error, onSave, onCancel }: NotePanelProps) => {
+export const NotePanel = ({
+  name,
+  size,
+  saving,
+  deleting = false,
+  error,
+  mode = "create",
+  initialNote,
+  onSave,
+  onDelete,
+  onCancel,
+}: NotePanelProps) => {
+  const isEdit = mode === "edit";
+  const busy = saving || deleting;
   const submit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!saving) onSave(String(new FormData(event.currentTarget).get("note") ?? ""));
+    if (!busy) onSave(String(new FormData(event.currentTarget).get("note") ?? ""));
   };
   const keys = (event: KeyboardEvent<HTMLFormElement>) => {
     if (event.key === "Escape") {
@@ -259,9 +364,9 @@ export const NotePanel = ({ name, size, saving, error, onSave, onCancel }: NoteP
   return (
     <>
       <form
-        {...stylex.props(styles.panel, saving && styles.hidden)}
-        aria-label="Add a note to this grab"
-        aria-busy={saving}
+        {...stylex.props(styles.panel, busy && styles.hidden)}
+        aria-label={isEdit ? "Edit this grab's note" : "Add a note to this grab"}
+        aria-busy={busy}
         onSubmit={submit}
         onKeyDown={keys}
       >
@@ -274,9 +379,10 @@ export const NotePanel = ({ name, size, saving, error, onSave, onCancel }: NoteP
           name="note"
           aria-label="Note (optional)"
           placeholder="Optional note, e.g. “make this button smaller”"
+          defaultValue={initialNote ?? ""}
           maxLength={2000}
           // The note was sent with the save; edits now would be silently dropped.
-          readOnly={saving}
+          readOnly={busy}
           // oxlint-disable-next-line jsx-a11y/no-autofocus -- the panel opens from an explicit selection; typing is the next step.
           autoFocus
         />
@@ -286,13 +392,23 @@ export const NotePanel = ({ name, size, saving, error, onSave, onCancel }: NoteP
           </p>
         )}
         <div {...stylex.props(styles.actions)}>
-          <button type="submit" {...stylex.props(styles.button, styles.primary)} disabled={saving}>
+          {isEdit && onDelete && (
+            <button
+              type="button"
+              {...stylex.props(styles.button, styles.danger)}
+              disabled={busy}
+              onClick={onDelete}
+            >
+              Delete
+            </button>
+          )}
+          <button type="submit" {...stylex.props(styles.button, styles.primary)} disabled={busy}>
             Save
           </button>
         </div>
       </form>
       {/* Keep the live region mounted outside the hidden form to announce progress. */}
-      <Toast message={saving ? "Saving grab…" : ""} />
+      <Toast message={deleting ? "Deleting grab…" : saving ? "Saving grab…" : ""} />
     </>
   );
 };

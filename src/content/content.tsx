@@ -3,7 +3,7 @@ import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { createRoot } from "react-dom/client";
 
-import type { Rect } from "../grab/grab.models.ts";
+import type { PageAnnotation, Rect } from "../grab/grab.models.ts";
 import {
   accessibleFrameDocuments,
   allFrameElements,
@@ -19,17 +19,42 @@ import {
   geometry,
   inaccessibleFrameShields,
   isDocumentMountable,
+  isElementRendered,
   isInsideOpenAutoPopover,
+  resolveLocator,
   saveGrab,
+  scrollElementIntoView,
   scrollFrom,
   step,
 } from "./content.dom.ts";
-import { Inspect, NotePanel, overlayStyles, PickerHint, Selection, Toast } from "./overlay.component.tsx";
+import {
+  AnnotationOutline,
+  Inspect,
+  NotePanel,
+  overlayStyles,
+  PickerHint,
+  Selection,
+  Toast,
+} from "./overlay.component.tsx";
 
 /*
- * Injected on demand into the top frame by the shortcut or popup. Running the file again in
- * the same page toggles the picker instead of mounting a second one.
+ * Injected on demand into the top frame by the background worker or side panel.
+ * Bare injection initializes the overlay and message listener idempotently without
+ * starting the picker; commands arrive via chrome.runtime.onMessage.
  */
+
+export type ContentCommand =
+  | { readonly type: "toggle-picker" }
+  | {
+      readonly type: "sync-annotations";
+      readonly showOutlines: boolean;
+      readonly annotations: ReadonlyArray<PageAnnotation>;
+    }
+  | {
+      readonly type: "probe-grabs";
+      readonly annotations: ReadonlyArray<Pick<PageAnnotation, "id" | "locator">>;
+    }
+  | { readonly type: "open-grab-editor"; readonly annotation: PageAnnotation };
 
 type Target = {
   readonly element: Element;
@@ -39,19 +64,23 @@ type Target = {
   readonly size: string;
   readonly label: string;
 };
+type EditingState = { readonly id: string; readonly note: string };
 type Picker = {
   readonly active: boolean;
   readonly hovered?: Target | undefined;
   readonly selected?: Target | undefined;
+  readonly editing?: EditingState | undefined;
   readonly saving: boolean;
+  readonly deleting: boolean;
   readonly error?: string | undefined;
   readonly useModalDialog: boolean;
   readonly frameShields: ReadonlyArray<Rect>;
 };
+type Outline = { readonly id: string; readonly rect: Rect };
 
 declare global {
   // oxlint-disable-next-line no-var -- an isolated-world global marks an existing injection.
-  var uiAnnotatorToggle: (() => void) | undefined;
+  var uiAnnotatorInitialized: boolean | undefined;
 }
 
 // Replaced with the compiled StyleX CSS at build time (vite.content.config.ts).
@@ -78,9 +107,10 @@ const CAPTURE_EVENTS = [
 
 const activationAnnouncement = "Element picker active. Click an element, or use arrow keys and Enter. Esc exits.";
 
-const off: Picker = { active: false, saving: false, useModalDialog: false, frameShields: [] };
+const off: Picker = { active: false, saving: false, deleting: false, useModalDialog: false, frameShields: [] };
 // Kept alive: the controller writes them before React mounts and subscribes.
 const pickerAtom = Atom.make<Picker>(off).pipe(Atom.keepAlive);
+const outlinesAtom = Atom.make<ReadonlyArray<Outline>>([]).pipe(Atom.keepAlive);
 const toastAtom = Atom.make<string | undefined>(undefined).pipe(Atom.keepAlive);
 const registry = AtomRegistry.make();
 
@@ -96,6 +126,7 @@ type ModalShieldEntry = { readonly host: HTMLElement; readonly shadow: ShadowRoo
 const modalShieldHosts = new Map<Element, ModalShieldEntry>();
 
 type FrameEntry = { readonly doc: Document; readonly handler: (event: Event) => void };
+type OutlineFrameEntry = { readonly doc: Document; readonly onScroll: () => void; readonly onResize: () => void };
 type CapturedNotePointer = { readonly pointerId: number; readonly button: HTMLButtonElement | null };
 
 let pointer: { x: number; y: number } | undefined;
@@ -108,6 +139,19 @@ const frameListeners = new Map<Window, FrameEntry>();
 const frameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
 let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
 let savedCursor: { value: string; priority: string } | undefined;
+
+let syncedShowOutlines = false;
+let syncedAnnotations: ReadonlyArray<PageAnnotation> = [];
+const annotationsById = new Map<string, PageAnnotation>();
+const resolvedElements = new Map<string, Element | null>();
+let outlineObserversAttached = false;
+let outlineRafId: number | undefined;
+let outlineNeedsResolve = false;
+let outlineResizeObserver: ResizeObserver | undefined;
+const observedResizeElements = new Set<Element>();
+const outlineMutationObservers = new Map<Document, MutationObserver>();
+const outlineFrameWindows = new Map<Window, OutlineFrameEntry>();
+const outlineFrameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
 
 const set = (patch: Partial<Picker>) => registry.set(pickerAtom, { ...registry.get(pickerAtom), ...patch });
 
@@ -190,12 +234,255 @@ const promoteHost = (mountParent: HTMLElement = document.documentElement) => {
   host.showPopover();
 };
 
+const ensureHostPromoted = () => {
+  if (host.parentElement !== document.documentElement || !host.matches(":popover-open") || host.popover !== "manual") {
+    promoteHost();
+  }
+};
+
 const demoteHost = () => {
   if (host.matches(":popover-open")) host.hidePopover();
   host.popover = "manual";
   host.style.display = "none";
   if (host.parentElement !== document.documentElement) document.documentElement.append(host);
 };
+
+const shouldShowOutlines = () =>
+  syncedShowOutlines && syncedAnnotations.length > 0 && !registry.get(pickerAtom).active;
+
+const sameOutlines = (a: ReadonlyArray<Outline>, b: ReadonlyArray<Outline>) => {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.id !== right.id ||
+      left.rect.x !== right.rect.x ||
+      left.rect.y !== right.rect.y ||
+      left.rect.width !== right.rect.width ||
+      left.rect.height !== right.rect.height
+    ) {
+      return false;
+    }
+  }
+  return true;
+};
+
+const cancelOutlineRaf = () => {
+  if (outlineRafId !== undefined) {
+    cancelAnimationFrame(outlineRafId);
+    outlineRafId = undefined;
+  }
+};
+
+const syncResizeTargets = (elements: ReadonlyArray<Element>) => {
+  if (!outlineResizeObserver) return;
+  const next = new Set<Element>(elements);
+  if (document.documentElement) next.add(document.documentElement);
+  for (const el of Array.from(observedResizeElements)) {
+    if (!next.has(el)) {
+      outlineResizeObserver.unobserve(el);
+      observedResizeElements.delete(el);
+    }
+  }
+  for (const el of next) {
+    if (!observedResizeElements.has(el)) {
+      outlineResizeObserver.observe(el);
+      observedResizeElements.add(el);
+    }
+  }
+};
+
+const isOwnHostMutation = (record: MutationRecord) => {
+  if (record.target === host || modalShieldHosts.has(record.target as Element)) return true;
+  if (record.type === "childList") {
+    const touched = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
+    if (touched.length > 0 && touched.every((node) => node === host)) return true;
+  }
+  return false;
+};
+
+const onOutlineMutations = (records: ReadonlyArray<MutationRecord>) => {
+  if (records.some((record) => !isOwnHostMutation(record))) {
+    scheduleOutlineRefresh(true);
+  }
+};
+
+const observeOutlineDocument = (doc: Document) => {
+  if (outlineMutationObservers.has(doc) || !doc.documentElement) return;
+  const observer = new MutationObserver(onOutlineMutations);
+  observer.observe(doc.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["style", "class", "hidden", "open", "inert"],
+  });
+  outlineMutationObservers.set(doc, observer);
+};
+
+const detachOutlineFrameWindow = (win: Window) => {
+  const entry = outlineFrameWindows.get(win);
+  if (!entry) return;
+  outlineFrameWindows.delete(win);
+  try {
+    win.removeEventListener("scroll", entry.onScroll, { capture: true });
+    win.removeEventListener("resize", entry.onResize);
+  } catch {
+    // Frame may already be detached or navigated cross-origin.
+  }
+};
+
+const onOutlineScroll = () => scheduleOutlineRefresh(false);
+const onOutlineResize = () => scheduleOutlineRefresh(false);
+
+const onOutlineFrameLoad = () => {
+  if (!outlineObserversAttached) return;
+  syncOutlineFrameObservers();
+  scheduleOutlineRefresh(true);
+};
+
+const syncOutlineFrameObservers = () => {
+  if (!outlineObserversAttached) return;
+  const activeFrames = new Set(allFrameElements(document, host));
+  for (const frame of Array.from(outlineFrameLoadElements)) {
+    if (!activeFrames.has(frame)) {
+      frame.removeEventListener("load", onOutlineFrameLoad);
+      outlineFrameLoadElements.delete(frame);
+    }
+  }
+  for (const frame of activeFrames) {
+    if (!outlineFrameLoadElements.has(frame)) {
+      frame.addEventListener("load", onOutlineFrameLoad);
+      outlineFrameLoadElements.add(frame);
+    }
+  }
+
+  const activeDocs = new Set<Document>([document]);
+  const activeWindows = new Set<Window>();
+  for (const doc of accessibleFrameDocuments(document, host)) {
+    activeDocs.add(doc);
+    observeOutlineDocument(doc);
+    const win = doc.defaultView;
+    if (!win || win === window) continue;
+    activeWindows.add(win);
+    const existing = outlineFrameWindows.get(win);
+    if (existing && existing.doc === doc) continue;
+    if (existing) detachOutlineFrameWindow(win);
+    try {
+      win.addEventListener("scroll", onOutlineScroll, { capture: true, passive: true });
+      win.addEventListener("resize", onOutlineResize, { passive: true });
+      outlineFrameWindows.set(win, { doc, onScroll: onOutlineScroll, onResize: onOutlineResize });
+    } catch {
+      // Cross-origin or closed frame.
+    }
+  }
+
+  for (const [doc, observer] of Array.from(outlineMutationObservers.entries())) {
+    if (!activeDocs.has(doc)) {
+      observer.disconnect();
+      outlineMutationObservers.delete(doc);
+    }
+  }
+  for (const win of Array.from(outlineFrameWindows.keys())) {
+    if (!activeWindows.has(win)) detachOutlineFrameWindow(win);
+  }
+};
+
+const attachOutlineObservers = () => {
+  if (outlineObserversAttached) {
+    syncOutlineFrameObservers();
+    return;
+  }
+  outlineObserversAttached = true;
+  window.addEventListener("scroll", onOutlineScroll, { capture: true, passive: true });
+  window.addEventListener("resize", onOutlineResize, { passive: true });
+  if (typeof ResizeObserver === "function") {
+    outlineResizeObserver = new ResizeObserver(() => scheduleOutlineRefresh(false));
+  }
+  observeOutlineDocument(document);
+  syncOutlineFrameObservers();
+};
+
+const detachOutlineObservers = () => {
+  cancelOutlineRaf();
+  outlineNeedsResolve = false;
+  if (!outlineObserversAttached) return;
+  outlineObserversAttached = false;
+  window.removeEventListener("scroll", onOutlineScroll, { capture: true });
+  window.removeEventListener("resize", onOutlineResize);
+  for (const frame of Array.from(outlineFrameLoadElements)) {
+    frame.removeEventListener("load", onOutlineFrameLoad);
+  }
+  outlineFrameLoadElements.clear();
+  for (const win of Array.from(outlineFrameWindows.keys())) detachOutlineFrameWindow(win);
+  for (const observer of outlineMutationObservers.values()) observer.disconnect();
+  outlineMutationObservers.clear();
+  outlineResizeObserver?.disconnect();
+  outlineResizeObserver = undefined;
+  observedResizeElements.clear();
+};
+
+const refreshOutlines = (forceResolve = false) => {
+  const resolve = forceResolve || outlineNeedsResolve;
+  outlineNeedsResolve = false;
+  if (!shouldShowOutlines()) {
+    detachOutlineObservers();
+    if (registry.get(outlinesAtom).length > 0) registry.set(outlinesAtom, []);
+    if (!registry.get(pickerAtom).active && !registry.get(toastAtom)) demoteHost();
+    return;
+  }
+  attachOutlineObservers();
+  const next: Array<Outline> = [];
+  const renderedElements: Array<Element> = [];
+  for (const annotation of syncedAnnotations) {
+    let element = resolvedElements.get(annotation.id);
+    if (resolve || !element || !element.isConnected) {
+      element = resolveLocator(annotation.locator, document);
+      resolvedElements.set(annotation.id, element);
+    }
+    if (!element || !isElementRendered(element)) continue;
+    const rect = geometry(element);
+    if (rect.width < 1 || rect.height < 1) continue;
+    renderedElements.push(element);
+    next.push({ id: annotation.id, rect });
+  }
+  syncResizeTargets(renderedElements);
+  if (!sameOutlines(registry.get(outlinesAtom), next)) {
+    registry.set(outlinesAtom, next);
+  }
+  if (next.length > 0 || registry.get(toastAtom)) {
+    ensureHostPromoted();
+  } else if (!registry.get(pickerAtom).active) {
+    demoteHost();
+  }
+};
+
+const scheduleOutlineRefresh = (resolve: boolean) => {
+  outlineNeedsResolve = outlineNeedsResolve || resolve;
+  if (outlineRafId !== undefined || !shouldShowOutlines()) return;
+  outlineRafId = requestAnimationFrame(() => {
+    outlineRafId = undefined;
+    refreshOutlines(false);
+  });
+};
+
+const applySyncAnnotations = (showOutlines: boolean, annotations: ReadonlyArray<PageAnnotation>) => {
+  syncedShowOutlines = showOutlines;
+  syncedAnnotations = annotations;
+  annotationsById.clear();
+  resolvedElements.clear();
+  for (const annotation of annotations) {
+    annotationsById.set(annotation.id, annotation);
+  }
+  if (registry.get(pickerAtom).active) return;
+  refreshOutlines(true);
+};
+
+const probeGrabs = (annotations: ReadonlyArray<Pick<PageAnnotation, "id" | "locator">>): Array<string> =>
+  annotations.flatMap((annotation) => {
+    const element = resolveLocator(annotation.locator, document);
+    return element && isElementRendered(element) ? [annotation.id] : [];
+  });
 
 const closeModalDialog = () => {
   if (modalDialogEl?.open) modalDialogEl.close();
@@ -314,13 +601,32 @@ const refresh = () => {
   });
 };
 
-const select = (element: Element | undefined) => {
-  if (!element) return;
+const focusNoteTextarea = (moveCaretToEnd = false) => {
+  requestAnimationFrame(() => {
+    const textarea = shadow.querySelector("textarea");
+    if (!textarea) return;
+    textarea.focus();
+    if (moveCaretToEnd) {
+      const len = textarea.value.length;
+      textarea.setSelectionRange(len, len);
+    }
+  });
+};
+
+const openTarget = (element: Element | undefined, editing?: EditingState): { ok: boolean; message?: string } => {
+  if (!element) return { ok: false, message: "No element selected." };
   const candidate = target(element);
   if (candidate.visible.width < 1 || candidate.visible.height < 1) {
-    registry.set(toastAtom, "That element has no visible area. Pick another one.");
-    return;
+    const message = editing
+      ? "That element has no visible area."
+      : "That element has no visible area. Pick another one.";
+    registry.set(toastAtom, message);
+    return { ok: false, message };
   }
+  const wasActive = registry.get(pickerAtom).active;
+  if (!wasActive) returnFocus = document.activeElement;
+  detachOutlineObservers();
+  if (registry.get(outlinesAtom).length > 0) registry.set(outlinesAtom, []);
   const useModalDialog = findOpenModalDialog(host, element) !== null;
   const openAutos = useModalDialog ? [] : findOpenAutoPopovers(host);
   activeAutoPopover = useModalDialog ? null : findOpenAutoPopover(host, element);
@@ -340,9 +646,49 @@ const select = (element: Element | undefined) => {
   }
   clearModalShields();
   setPickerCursor(false);
+  attachListeners();
   promoteHost(mountParent);
-  set({ selected: candidate, hovered: undefined, error: undefined, useModalDialog, frameShields: [] });
-  requestAnimationFrame(() => shadow.querySelector("textarea")?.focus());
+  registry.set(pickerAtom, {
+    ...off,
+    active: true,
+    selected: candidate,
+    editing,
+    useModalDialog,
+  });
+  focusNoteTextarea(editing !== undefined);
+  return { ok: true };
+};
+
+const select = (element: Element | undefined) => {
+  openTarget(element);
+};
+
+const editAnnotation = (id: string) => {
+  const annotation = annotationsById.get(id);
+  if (!annotation) return;
+  let element = resolvedElements.get(id);
+  if (!element || !element.isConnected) {
+    element = resolveLocator(annotation.locator, document);
+    resolvedElements.set(id, element);
+  }
+  if (!element || !isElementRendered(element)) {
+    refreshOutlines(true);
+    return;
+  }
+  openTarget(element, { id: annotation.id, note: annotation.note });
+};
+
+const openGrabEditor = (annotation: PageAnnotation): { ok: boolean; message?: string } => {
+  const current = registry.get(pickerAtom);
+  if (current.saving || current.deleting) {
+    return { ok: false, message: "Finish the current change first." };
+  }
+  const element = resolveLocator(annotation.locator, document);
+  if (!element || !isElementRendered(element)) {
+    return { ok: false, message: "Could not find this element on the page." };
+  }
+  scrollElementIntoView(element);
+  return openTarget(element, { id: annotation.id, note: annotation.note });
 };
 
 const addCaptureListeners = (win: Window, handler: (event: Event) => void) => {
@@ -443,6 +789,8 @@ const detachListeners = () => {
 };
 
 const start = () => {
+  detachOutlineObservers();
+  if (registry.get(outlinesAtom).length > 0) registry.set(outlinesAtom, []);
   returnFocus = document.activeElement;
   const hasOpenModal = findOpenModalDialog(host) !== null;
   activeAutoPopover = hasOpenModal ? null : findOpenAutoPopover(host);
@@ -471,18 +819,57 @@ const stop = () => {
   setPickerCursor(false);
   registry.set(pickerAtom, off);
   detachListeners();
-  if (registry.get(toastAtom)) promoteHost();
-  else demoteHost();
+  if (shouldShowOutlines()) {
+    refreshOutlines(true);
+  } else if (registry.get(toastAtom)) {
+    ensureHostPromoted();
+  } else {
+    demoteHost();
+  }
 };
 
-// A save in flight keeps the draft, so a failure can still offer the note for retry.
+// A save or delete in flight keeps the draft, so a failure can still offer the note for retry.
 const cancel = () => {
-  if (!registry.get(pickerAtom).saving) stop();
+  const { saving, deleting } = registry.get(pickerAtom);
+  if (!saving && !deleting) stop();
+};
+
+const updateLocalNote = (id: string, note: string) => {
+  const existing = annotationsById.get(id);
+  if (!existing) return;
+  const updated: PageAnnotation = { ...existing, note };
+  annotationsById.set(id, updated);
+  syncedAnnotations = syncedAnnotations.map((item) => (item.id === id ? updated : item));
+};
+
+const removeLocalAnnotation = (id: string) => {
+  annotationsById.delete(id);
+  resolvedElements.delete(id);
+  syncedAnnotations = syncedAnnotations.filter((item) => item.id !== id);
 };
 
 const save = async (note: string) => {
-  const { selected, saving } = registry.get(pickerAtom);
-  if (!selected || saving) return;
+  const { selected, editing, saving, deleting } = registry.get(pickerAtom);
+  if (!selected || saving || deleting) return;
+  if (editing) {
+    const trimmed = note.trim();
+    set({ saving: true, error: undefined });
+    try {
+      const response: { ok?: boolean; message?: string } | undefined = await chrome.runtime.sendMessage({
+        type: "update-grab-note",
+        request: { id: editing.id, note: trimmed },
+      });
+      if (!response?.ok) throw new Error(response?.message ?? "The extension did not answer.");
+      updateLocalNote(editing.id, trimmed);
+      stop();
+      registry.set(toastAtom, "Note updated.");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      set({ saving: false, error: `Not saved: ${message}` });
+      focusNoteTextarea();
+    }
+    return;
+  }
   await saveGrab(selected.element, note, {
     onStart: () => set({ saving: true, error: undefined }),
     onSaved: () => {
@@ -492,9 +879,29 @@ const save = async (note: string) => {
     onError: (error) => {
       // Restore the panel with the note as typed, ready to retry.
       set({ saving: false, error });
-      requestAnimationFrame(() => shadow.querySelector("textarea")?.focus());
+      focusNoteTextarea();
     },
   });
+};
+
+const remove = async () => {
+  const { editing, saving, deleting } = registry.get(pickerAtom);
+  if (!editing || saving || deleting) return;
+  set({ deleting: true, error: undefined });
+  try {
+    const response: { ok?: boolean; message?: string } | undefined = await chrome.runtime.sendMessage({
+      type: "delete-grab",
+      request: { id: editing.id },
+    });
+    if (!response?.ok) throw new Error(response?.message ?? "The extension did not answer.");
+    removeLocalAnnotation(editing.id);
+    stop();
+    registry.set(toastAtom, "Grab deleted.");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    set({ deleting: false, error: `Not deleted: ${message}` });
+    focusNoteTextarea();
+  }
 };
 
 // Stable identity so React calls it only on mount and unmount.
@@ -524,6 +931,23 @@ const cycleNoteFocus = (backwards: boolean) => {
   stops[nextIndex]?.focus();
 };
 
+const activateShadowButton = (button: HTMLButtonElement) => {
+  if (button.disabled || !button.isConnected) return;
+  if (button.type === "submit" && button.form) {
+    button.form.requestSubmit(button);
+    return;
+  }
+  button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: false }));
+};
+
+const noteButtonFromEvent = (mouseEvent: MouseEvent): HTMLButtonElement | null => {
+  const targetNode =
+    mouseEvent.detail === 0
+      ? shadow.activeElement
+      : shadow.elementFromPoint(mouseEvent.clientX, mouseEvent.clientY);
+  return targetNode?.closest<HTMLButtonElement>("button:not([disabled])") ?? null;
+};
+
 const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
   const state = registry.get(pickerAtom);
   if (!state.active) return;
@@ -534,8 +958,8 @@ const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
     return;
   }
 
-  // While saving, keep underlying overlays open and preserve the draft on Escape.
-  if (state.saving) {
+  // While saving or deleting, keep underlying overlays open and preserve the draft on Escape.
+  if (state.saving || state.deleting) {
     stopEvent(event, event.target !== host);
     return;
   }
@@ -581,7 +1005,7 @@ const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
       stopEvent(event);
       if (button && !button.disabled && button.isConnected) {
         const under = shadow.elementFromPoint(pointerEvent.clientX, pointerEvent.clientY);
-        if (under && button.contains(under)) button.click();
+        if (under && button.contains(under)) activateShadowButton(button);
       }
       return;
     }
@@ -595,6 +1019,15 @@ const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
             pointerId: pointerEvent.pointerId,
             button: under?.closest<HTMLButtonElement>("button:not([disabled])") ?? null,
           };
+        }
+      } else if (event.type === "click") {
+        const button = noteButtonFromEvent(event as MouseEvent);
+        if (button && button.type === "button") {
+          // stopImmediatePropagation in window capture halts dispatch before entering the closed
+          // shadow root; re-dispatch non-composed so React onClick runs without reaching the page.
+          stopEvent(event);
+          activateShadowButton(button);
+          return;
         }
       }
       // Let native NotePanel controls run while blocking document capture-phase outside-click handlers.
@@ -659,26 +1092,38 @@ const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
 };
 
 const Overlay = () => {
-  const { active, hovered, selected, saving, error, useModalDialog, frameShields } = useAtomValue(pickerAtom);
+  const { active, hovered, selected, editing, saving, deleting, error, useModalDialog, frameShields } =
+    useAtomValue(pickerAtom);
+  const outlines = useAtomValue(outlinesAtom);
   const toast = useAtomValue(toastAtom);
+  const busy = saving || deleting;
   const noteOverlay = selected && (
     <>
-      {!saving && <Selection rect={selected.visible} />}
+      {!busy && <Selection rect={selected.visible} />}
       <NotePanel
+        key={editing ? `edit:${editing.id}` : "create"}
         name={selected.name}
         size={selected.size}
+        mode={editing ? "edit" : "create"}
+        initialNote={editing?.note}
         saving={saving}
+        deleting={deleting}
         error={error}
         onSave={(note) => void save(note)}
+        onDelete={editing ? () => void remove() : undefined}
         onCancel={cancel}
       />
     </>
   );
   return (
     <>
+      {!active &&
+        outlines.map((outline) => (
+          <AnnotationOutline key={outline.id} id={outline.id} rect={outline.rect} onEdit={editAnnotation} />
+        ))}
       {active &&
         !selected &&
-        !saving &&
+        !busy &&
         frameShields.map((rect, index) => (
           <div key={index} data-frame-shield {...stylex.props(overlayStyles.frameShield(rect))} />
         ))}
@@ -695,13 +1140,41 @@ const Overlay = () => {
       <div role="status" {...stylex.props(overlayStyles.srOnly)}>
         {active && !selected ? (hovered ? hovered.label : activationAnnouncement) : ""}
       </div>
-      {toast && !saving && <Toast message={toast} />}
+      {toast && !busy && <Toast message={toast} />}
     </>
   );
 };
 
-if (globalThis.uiAnnotatorToggle) globalThis.uiAnnotatorToggle();
-else {
+const handleCommand = (
+  message: unknown,
+  _sender: chrome.runtime.MessageSender,
+  respond: (response?: unknown) => void,
+): boolean => {
+  if (!message || typeof message !== "object" || !("type" in message)) return false;
+  const command = message as ContentCommand;
+  switch (command.type) {
+    case "toggle-picker":
+      if (registry.get(pickerAtom).active) cancel();
+      else start();
+      respond({ ok: true });
+      return false;
+    case "sync-annotations":
+      applySyncAnnotations(command.showOutlines, command.annotations);
+      respond({ ok: true });
+      return false;
+    case "probe-grabs":
+      respond({ ok: true, ids: probeGrabs(command.annotations) });
+      return false;
+    case "open-grab-editor":
+      respond(openGrabEditor(command.annotation));
+      return false;
+    default:
+      return false;
+  }
+};
+
+if (!globalThis.uiAnnotatorInitialized) {
+  globalThis.uiAnnotatorInitialized = true;
   const style = document.createElement("style");
   style.textContent = `:host { all: initial; } ${css}`;
   const container = document.createElement("div");
@@ -714,14 +1187,13 @@ else {
   );
   registry.subscribe(toastAtom, (message) => {
     if (message) {
-      if (!registry.get(pickerAtom).active && (!host.matches(":popover-open") || host.popover !== "manual")) {
-        promoteHost();
-      }
-      setTimeout(() => registry.get(toastAtom) === message && registry.set(toastAtom, undefined), 3000);
-    } else if (!registry.get(pickerAtom).active) {
+      if (!registry.get(pickerAtom).active) ensureHostPromoted();
+      setTimeout(() => {
+        if (registry.get(toastAtom) === message) registry.set(toastAtom, undefined);
+      }, 3000);
+    } else if (!registry.get(pickerAtom).active && registry.get(outlinesAtom).length === 0) {
       demoteHost();
     }
   });
-  globalThis.uiAnnotatorToggle = () => (registry.get(pickerAtom).active ? cancel() : start());
-  start();
+  chrome.runtime.onMessage.addListener(handleCommand);
 }

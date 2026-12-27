@@ -22,7 +22,7 @@ const shortcutFallback: Record<ShortcutCommand["name"], string> = {
   "copy-all": "Copy a prompt for this site's saved grabs",
 };
 
-const withStorageLock = async <A>(run: () => Promise<A>): Promise<A> =>
+export const withStorageLock = async <A>(run: () => Promise<A>): Promise<A> =>
   navigator.locks.request(storageLockName, { mode: "exclusive" }, run);
 
 const isQuotaError = (error: unknown) =>
@@ -45,7 +45,7 @@ const compactedLegacyGrabs = (items: Record<string, unknown>) => {
   return compacted;
 };
 
-const setWithQuotaCompactionUnlocked = async (
+export const setWithQuotaCompactionUnlocked = async (
   updates: Record<string, unknown>,
   onRetry?: (snapshot: Record<string, unknown>) => Record<string, unknown>,
 ) => {
@@ -99,7 +99,7 @@ export const readGrabs = async () => {
     .sort((a, b) => b.createdAt - a.createdAt);
 };
 
-const readSettings = async (): Promise<Settings> => {
+export const readSettings = async (): Promise<Settings> => {
   const items: Record<string, unknown> = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
   return decodeSettings(items[SETTINGS_STORAGE_KEY]);
 };
@@ -169,6 +169,7 @@ export const chromeCollection: Collection["Service"] = {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (tab?.id === undefined) throw new Error("no active tab");
     await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ["content.js"] });
+    await chrome.tabs.sendMessage(tab.id, { type: "toggle-picker" });
   }, "Use the selection shortcut on a new tab. Chrome blocks selection on browser and store pages"),
   shortcut: attempt(() => chrome.commands.getAll()).pipe(
     Effect.map((commands) => commands.find(({ name }) => name === "toggle-selection")?.shortcut || undefined),
