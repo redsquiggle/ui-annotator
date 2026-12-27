@@ -178,6 +178,7 @@ type FakeNode = {
   popoverTargetElement?: FakeNode | null;
   assignedSlot?: FakeNode | null;
   assignedElements?: () => Array<FakeNode>;
+  getBoundingClientRect?: () => { left: number; top: number; width: number; height: number };
   matches: (selector: string) => boolean;
   getRootNode: () => FakeDoc | FakeShadow;
 };
@@ -189,6 +190,7 @@ type FakeShadow = {
   nodes: Array<FakeNode>;
   querySelector: (selector: string) => FakeNode | null;
   querySelectorAll: (selector: string) => Array<FakeNode>;
+  elementsFromPoint?: (x: number, y: number) => Array<FakeNode>;
 };
 
 type FakeDoc = {
@@ -198,6 +200,7 @@ type FakeDoc = {
   querySelector: (selector: string) => FakeNode | null;
   querySelectorAll: (selector: string) => Array<FakeNode>;
   createTreeWalker: (root: FakeDoc | FakeShadow) => { nextNode: () => FakeNode | null };
+  elementsFromPoint?: (x: number, y: number) => Array<FakeNode>;
 };
 
 const makeFakeDoc = () => {
@@ -269,12 +272,16 @@ test("findOpenModalDialog locates top-document and shadow modal dialogs while sk
 
   const shadowHost = makeFakeElement(topDoc, "my-modal");
   const closedShadow = attachFakeShadow(topDoc, shadowHost);
-  const shadowDialog = makeFakeElement(topDoc, "dialog", { shadowRoot: closedShadow, matches: ["dialog:modal", ":modal"] });
+  const shadowDialog = Object.assign(
+    makeFakeElement(topDoc, "dialog", { shadowRoot: closedShadow, matches: ["dialog:modal", ":modal"] }),
+    { getBoundingClientRect: () => ({ left: 100, top: 80, right: 500, bottom: 320, width: 400, height: 240 }) },
+  );
   const shadowButton = makeFakeElement(topDoc, "button", { parent: shadowDialog, shadowRoot: closedShadow });
 
   await withGlobals(
     {
       document: topDoc,
+      window: { innerWidth: 1280, innerHeight: 720 },
       NodeFilter: { SHOW_ELEMENT: 1 },
       chrome: {
         dom: {
@@ -289,7 +296,27 @@ test("findOpenModalDialog locates top-document and shadow modal dialogs while sk
       expect(findOpenModalDialog(skip as unknown as Element, shadowButton as unknown as Element)).toBe(
         shadowDialog as unknown as Element,
       );
-      const lightDialog = makeFakeElement(topDoc, "dialog", { matches: ["dialog:modal", ":modal"] });
+      const lightDialog = Object.assign(
+        makeFakeElement(topDoc, "dialog", { matches: ["dialog:modal", ":modal"] }),
+        { getBoundingClientRect: () => ({ left: 200, top: 120, right: 600, bottom: 360, width: 400, height: 240 }) },
+      );
+
+      closedShadow.elementsFromPoint = () => [shadowDialog];
+
+      // Light dialog on top at viewport origin (0, 0).
+      topDoc.elementsFromPoint = () => [skip, lightDialog, shadowHost];
+      expect(findOpenModalDialog(skip as unknown as Element)).toBe(lightDialog as unknown as Element);
+
+      // Shadow dialog on top at viewport origin (0, 0) via its host's shadow root.
+      topDoc.elementsFromPoint = () => [skip, shadowHost, lightDialog];
+      expect(findOpenModalDialog(skip as unknown as Element)).toBe(shadowDialog as unknown as Element);
+
+      // When `dialog::backdrop { pointer-events: none }`, (0, 0) misses and probing modal centers finds the active modal.
+      topDoc.elementsFromPoint = (x, y) => {
+        if (x === 0 && y === 0) return [];
+        if (x === 400 && y === 240) return [lightDialog];
+        return [];
+      };
       expect(findOpenModalDialog(skip as unknown as Element)).toBe(lightDialog as unknown as Element);
     },
   );
