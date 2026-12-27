@@ -1,4 +1,12 @@
-import type { ElementSummary, GrabRequest, LocatorHop, Rect } from "../grab/grab.models.ts";
+import { Option, Schema } from "effect";
+
+import {
+  type ElementSummary,
+  type GrabRequest,
+  type LocatorHop,
+  ReactComponents,
+  type Rect,
+} from "../grab/grab.models.ts";
 
 /*
  * Same-origin frames and shadow roots are walked from the top frame's content script, so one
@@ -708,30 +716,196 @@ export const probeAttribute = () => {
   return `data-ui-grab-${hex}`;
 };
 
+const FREEZE_STYLE_ATTR = "data-ui-annotator-freeze";
+
+const escapeTag = (tag: string) =>
+  typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(tag) : tag;
+
+const buildFreezeCss = (excludeTag: string) => {
+  const escaped = escapeTag(excludeTag);
+  return `*:not(${escaped}), *:not(${escaped})::before, *:not(${escaped})::after { animation-play-state: paused !important; }`;
+};
+
+const isWithinExcluded = (target: Element | null, excludeHost: Element): boolean => {
+  for (let node: Element | null = target; node; ) {
+    if (node === excludeHost) return true;
+    if (node.parentElement) node = node.parentElement;
+    else {
+      const root = node.getRootNode();
+      node = isShadowRoot(root) ? root.host : null;
+    }
+  }
+  return false;
+};
+
+const collectAnimationRoots = (
+  root: Document | ShadowRoot,
+  excludeHost: Element,
+  out: Array<Document | ShadowRoot>,
+  seen: Set<Document | ShadowRoot>,
+) => {
+  if (seen.has(root)) return;
+  seen.add(root);
+  out.push(root);
+  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+  if (!doc?.createTreeWalker) return;
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const element = node as Element;
+    if (element === excludeHost) continue;
+    const shadow = shadowOf(element);
+    if (shadow) collectAnimationRoots(shadow, excludeHost, out, seen);
+    if (isFrame(element)) {
+      const inner = safeFrameDocument(element);
+      if (inner) collectAnimationRoots(inner, excludeHost, out, seen);
+    }
+  }
+};
+
+export type AnimationFreeze = { readonly resume: () => void };
+
+/** Pauses running CSS/Web animations across document, shadow roots, and same-origin frames. */
+export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
+  const roots: Array<Document | ShadowRoot> = [];
+  collectAnimationRoots(document, excludeHost, roots, new Set());
+
+  const paused = new Set<Animation>();
+  // Pause running animations before injecting styles so CSS animations are captured while still running.
+  for (const root of roots) {
+    let animations: ReadonlyArray<Animation>;
+    try {
+      animations = typeof root.getAnimations === "function" ? root.getAnimations() : [];
+    } catch {
+      continue;
+    }
+    for (const animation of animations) {
+      if (paused.has(animation) || animation.playState !== "running") continue;
+      const effect = animation.effect;
+      const target = effect && "target" in effect ? (effect as KeyframeEffect).target : null;
+      if (isWithinExcluded(target, excludeHost)) continue;
+      try {
+        animation.pause();
+        paused.add(animation);
+      } catch {
+        // Ignore detached or cross-origin animation failures.
+      }
+    }
+  }
+
+  const css = buildFreezeCss(excludeHost.localName.toLowerCase());
+  const styles: Array<HTMLStyleElement> = [];
+  for (const root of roots) {
+    const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+    if (!doc || typeof doc.createElement !== "function") continue;
+    const container = root.nodeType === 9 ? ((root as Document).head ?? (root as Document).documentElement) : root;
+    if (!container || typeof container.append !== "function") continue;
+    try {
+      const style = doc.createElement("style");
+      style.setAttribute(FREEZE_STYLE_ATTR, "");
+      style.textContent = css;
+      container.append(style);
+      styles.push(style);
+    } catch {
+      // Ignore frames that disallow stylesheet injection or detached during activation.
+    }
+  }
+
+  let resumed = false;
+  return {
+    resume: () => {
+      if (resumed) return;
+      resumed = true;
+      for (const style of styles) {
+        try {
+          style.remove();
+        } catch {
+          // Frame may already be detached or navigated away.
+        }
+      }
+      for (const animation of paused) {
+        try {
+          if (animation.playState === "paused") animation.play();
+        } catch {
+          // Animation target may already be detached or invalidated.
+        }
+      }
+      styles.length = 0;
+      paused.clear();
+    },
+  };
+};
+
+const PROBE_TIMEOUT_MS = 2000;
+const decodeReact = Schema.decodeUnknownOption(ReactComponents);
+
+const probeReactComponents = async (
+  element: Element,
+  hosts: ReadonlyArray<Element>,
+): Promise<ReactComponents> => {
+  if (!element.isConnected) return [];
+  let attribute: string | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    attribute = probeAttribute();
+    element.setAttribute(attribute, "target");
+    for (const frameOrShadowHost of hosts) frameOrShadowHost.setAttribute(attribute, "host");
+    const response = await Promise.race([
+      chrome.runtime.sendMessage({ type: "probe", probeAttribute: attribute }) as Promise<
+        { ok?: boolean; react?: unknown } | undefined
+      >,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), PROBE_TIMEOUT_MS);
+      }),
+    ]);
+    if (!response?.ok) return [];
+    return Option.getOrElse(decodeReact(response.react), () => []);
+  } catch {
+    return [];
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (attribute) {
+      element.removeAttribute(attribute);
+      for (const frameOrShadowHost of hosts) frameOrShadowHost.removeAttribute(attribute);
+    }
+  }
+};
+
+export type ElementSnapshot = {
+  readonly page: { readonly title: string; readonly url: string };
+  readonly element: ElementSummary;
+  readonly locator: ReadonlyArray<LocatorHop>;
+  /** Starts immediately on select while the target is connected; falls back to [] on failure. */
+  readonly react: Promise<ReactComponents>;
+};
+
+/** Captures DOM metadata and starts the React fiber probe while the target is connected. */
+export const snapshotElement = (element: Element): ElementSnapshot => {
+  const located = locate(element);
+  return {
+    page: { title: document.title.slice(0, 500), url: location.href.slice(0, 4000) },
+    element: summarize(element),
+    locator: located.hops,
+    react: probeReactComponents(element, located.hosts),
+  };
+};
+
 export type SaveCallbacks = {
   readonly onStart: () => void;
   readonly onSaved: () => void;
   readonly onError: (message: string) => void;
 };
 
-/** Marks the target and its hosts with a probe attribute, sends the grab, and cleans up on exit. */
-export const saveGrab = async (element: Element, note: string, callbacks: SaveCallbacks) => {
+/** Sends a grab built from a selection-time snapshot so saves survive element unmount. */
+export const saveGrab = async (snapshot: ElementSnapshot, note: string, callbacks: SaveCallbacks) => {
   callbacks.onStart();
-  let attribute: string | undefined;
-  let hosts: Array<Element> = [];
   try {
-    if (!element.isConnected) throw new Error("The element left the page. Pick it again.");
-    const located = locate(element);
-    hosts = located.hosts;
-    attribute = probeAttribute();
-    element.setAttribute(attribute, "target");
-    for (const frameOrShadowHost of hosts) frameOrShadowHost.setAttribute(attribute, "host");
+    const react = await snapshot.react;
     const request: GrabRequest = {
       note: note.trim(),
-      page: { title: document.title.slice(0, 500), url: location.href.slice(0, 4000) },
-      element: summarize(element),
-      locator: located.hops,
-      probeAttribute: attribute,
+      page: snapshot.page,
+      element: snapshot.element,
+      locator: snapshot.locator,
+      react,
     };
     const response: { ok?: boolean; message?: string } | undefined = await chrome.runtime.sendMessage({
       type: "grab",
@@ -741,10 +915,5 @@ export const saveGrab = async (element: Element, note: string, callbacks: SaveCa
     callbacks.onSaved();
   } catch (error) {
     callbacks.onError(`Not saved: ${error instanceof Error ? error.message : String(error)}`);
-  } finally {
-    if (attribute) {
-      element.removeAttribute(attribute);
-      for (const frameOrShadowHost of hosts) frameOrShadowHost.removeAttribute(attribute);
-    }
   }
 };

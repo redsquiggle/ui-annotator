@@ -10,6 +10,7 @@ type SavedGrab = {
   note: string;
   element: { tag: string; id?: string; text?: string };
   locator: Array<{ root: string; xpath: string }>;
+  react: Array<{ name: string; source?: string }>;
 };
 
 type UpdatedGrab = { id: string; note: string };
@@ -35,11 +36,14 @@ const installExtensionHarness = async (page: Page) => {
     const saved: Array<unknown> = [];
     const updated: Array<unknown> = [];
     const deleted: Array<unknown> = [];
+    const probes: Array<{ attribute: string; foundTarget: boolean }> = [];
     const listeners: Array<(message: unknown, sender: unknown, respond: (response?: unknown) => void) => boolean | void> = [];
     const win = window as unknown as Record<string, unknown>;
     win.__savedGrabs = saved;
     win.__updatedGrabs = updated;
     win.__deletedGrabs = deleted;
+    win.__probeCalls = probes;
+    win.__nextProbeReact = [];
     win.__messageListeners = listeners;
     win.__failNextUpdate = null;
     win.__failNextDelete = null;
@@ -73,7 +77,15 @@ const installExtensionHarness = async (page: Page) => {
             if (index !== -1) listeners.splice(index, 1);
           },
         },
-        sendMessage: async (message: { type?: string; request?: unknown }) => {
+        sendMessage: async (message: { type?: string; request?: unknown; probeAttribute?: string }) => {
+          if (message?.type === "probe") {
+            const attr = String(message.probeAttribute ?? "");
+            probes.push({
+              attribute: attr,
+              foundTarget: Boolean(attr && document.querySelector(`[${attr}="target"]`)),
+            });
+            return { ok: true, react: win.__nextProbeReact };
+          }
           if (message?.type === "grab") {
             saved.push(message.request);
             return { ok: true };
@@ -1902,6 +1914,185 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
         await page.mouse.click(box2.x + box2.width / 2, box2.y + box2.height / 2);
         await page.waitForTimeout(80);
         expect((await getOverlayState(page))?.textareaValue).toBe("Second note");
+      },
+    );
+  });
+
+  test("freezes running CSS, transition, and Web animations, blocks hover-leave and keyup events, and resumes on exit", async () => {
+    await withPage(
+      "/freeze-and-hover-leave",
+      `<!doctype html>
+      <html>
+        <head>
+          <style>
+            @keyframes slide {
+              from { transform: translateX(0px); }
+              to { transform: translateX(200px); }
+            }
+            #css-run { animation: slide 2s linear infinite; width: 40px; height: 40px; background: #09f; }
+            #css-paused { animation: slide 2s linear infinite paused; width: 40px; height: 40px; background: #999; }
+            #fade-box { width: 80px; height: 40px; background: #f60; opacity: 1; transition: opacity 2s linear; }
+            #waapi-box { width: 40px; height: 40px; background: #3c3; }
+            #late-anim { width: 40px; height: 40px; background: #c3c; }
+            #late-anim.go { animation: slide 2s linear infinite; }
+            #hover-card { width: 160px; padding: 16px; border: 1px solid #333; margin-top: 20px; }
+          </style>
+        </head>
+        <body style="margin:0;padding:24px;">
+          <div id="css-run"></div>
+          <div id="css-paused"></div>
+          <div id="fade-box"></div>
+          <div id="waapi-box"></div>
+          <div id="late-anim"></div>
+          <div id="hover-card">
+            <button id="hover-btn">Hover Action</button>
+          </div>
+          <script>
+            window.waapi = document.getElementById("waapi-box").animate(
+              [{ transform: "translateX(0px)" }, { transform: "translateX(200px)" }],
+              { duration: 2000, iterations: Infinity },
+            );
+            requestAnimationFrame(() => {
+              document.getElementById("fade-box").style.opacity = "0";
+            });
+            window.hoverOpen = true;
+            window.blockedEvents = [];
+            const card = document.getElementById("hover-card");
+            for (const type of ["pointerleave", "pointerout", "mouseleave", "mouseout"]) {
+              card.addEventListener(type, () => {
+                window.blockedEvents.push(type);
+                window.hoverOpen = false;
+              });
+            }
+            window.addEventListener("keyup", (e) => {
+              window.blockedEvents.push("keyup:" + e.key);
+              window.hoverOpen = false;
+            });
+          </script>
+        </body>
+      </html>`,
+      async (page) => {
+        await page.waitForTimeout(120);
+        const beforeFadeOpacity = await page.evaluate(() => Number.parseFloat(getComputedStyle(document.getElementById("fade-box")!).opacity));
+        expect(beforeFadeOpacity).toBeGreaterThan(0);
+        expect(beforeFadeOpacity).toBeLessThan(1);
+
+        await injectPicker(page);
+        await page.waitForTimeout(80);
+
+        const frozenStates = await page.evaluate(() => {
+          const run = document.getElementById("css-run")!.getAnimations()[0];
+          const prePaused = document.getElementById("css-paused")!.getAnimations()[0];
+          const fade = document.getElementById("fade-box")!.getAnimations()[0];
+          const waapi = (window as unknown as { waapi: Animation }).waapi;
+          return {
+            stylePresent: document.querySelector("style[data-ui-annotator-freeze]") !== null,
+            runState: run?.playState,
+            prePausedState: prePaused?.playState,
+            fadeState: fade?.playState,
+            fadeOpacity: Number.parseFloat(getComputedStyle(document.getElementById("fade-box")!).opacity),
+            waapiState: waapi.playState,
+          };
+        });
+        expect(frozenStates.stylePresent).toBe(true);
+        expect(frozenStates.runState).toBe("paused");
+        expect(frozenStates.prePausedState).toBe("paused");
+        expect(frozenStates.fadeState).toBe("paused");
+        expect(frozenStates.fadeOpacity).toBeGreaterThan(0);
+        expect(frozenStates.fadeOpacity).toBeLessThan(1);
+        expect(frozenStates.waapiState).toBe("paused");
+
+        // Newly triggered CSS animation stays paused while picker is active.
+        await page.evaluate(() => document.getElementById("late-anim")!.classList.add("go"));
+        await page.waitForTimeout(60);
+        expect(
+          await page.evaluate(() => document.getElementById("late-anim")!.getAnimations()[0]?.playState),
+        ).toBe("paused");
+
+        // Moving pointer off hover card and firing trailing shortcut keyup does not dismiss it.
+        const cardBox = (await page.locator("#hover-card").boundingBox())!;
+        await page.mouse.move(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2);
+        await page.mouse.move(cardBox.x + cardBox.width + 120, cardBox.y + cardBox.height + 80);
+        await page.evaluate(() => {
+          document.getElementById("hover-card")!.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+          document.getElementById("hover-card")!.dispatchEvent(new MouseEvent("mouseout", { bubbles: true }));
+          document.getElementById("hover-card")!.dispatchEvent(new PointerEvent("pointerleave", { bubbles: false }));
+          document.getElementById("hover-card")!.dispatchEvent(new PointerEvent("pointerout", { bubbles: true }));
+          document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Alt", bubbles: true }));
+        });
+        expect(await page.evaluate(() => (window as unknown as { hoverOpen: boolean }).hoverOpen)).toBe(true);
+        expect(await page.evaluate(() => (window as unknown as { blockedEvents: Array<string> }).blockedEvents)).toEqual([]);
+
+        // Exiting picker removes pause stylesheet and resumes only animations paused by the annotator.
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(80);
+        const resumedStates = await page.evaluate(() => ({
+          stylePresent: document.querySelector("style[data-ui-annotator-freeze]") !== null,
+          runState: document.getElementById("css-run")!.getAnimations()[0]?.playState,
+          prePausedState: document.getElementById("css-paused")!.getAnimations()[0]?.playState,
+          fadeState: document.getElementById("fade-box")!.getAnimations()[0]?.playState,
+          lateState: document.getElementById("late-anim")!.getAnimations()[0]?.playState,
+          waapiState: (window as unknown as { waapi: Animation }).waapi.playState,
+        }));
+        expect(resumedStates.stylePresent).toBe(false);
+        expect(resumedStates.runState).toBe("running");
+        expect(resumedStates.prePausedState).toBe("paused");
+        expect(resumedStates.fadeState).toBe("running");
+        expect(resumedStates.lateState).toBe("running");
+        expect(resumedStates.waapiState).toBe("running");
+      },
+    );
+  });
+
+  test("snapshots ephemeral element and React metadata on selection so Save succeeds after unmount and scroll", async () => {
+    await withPage(
+      "/ephemeral-snapshot",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;height:1400px;">
+          <button id="toast-btn" style="padding:12px 20px;">Dismissing Toast</button>
+        </body>
+      </html>`,
+      async (page) => {
+        await page.evaluate(() => {
+          (window as unknown as Record<string, unknown>).__nextProbeReact = [
+            { name: "ToastBanner", source: "src/ToastBanner.tsx:18:4" },
+          ];
+        });
+        await injectPicker(page);
+        await clickCenterOf(page, "#toast-btn");
+
+        const probes = await page.evaluate(
+          () => (window as unknown as { __probeCalls: Array<{ attribute: string; foundTarget: boolean }> }).__probeCalls,
+        );
+        expect(probes).toHaveLength(1);
+        expect(probes[0]?.foundTarget).toBe(true);
+        // Probe attribute is cleaned up after probing.
+        expect(
+          await page.evaluate((attr) => document.querySelector(`[${attr}]`), probes[0]!.attribute),
+        ).toBeNull();
+
+        // Ephemeral toast unmounts and page scrolls before the user finishes typing.
+        await page.evaluate(() => {
+          document.getElementById("toast-btn")?.remove();
+          window.scrollTo(0, 300);
+        });
+        await page.mouse.wheel(0, 100);
+        await page.waitForTimeout(60);
+
+        const stateBeforeSave = await getOverlayState(page);
+        expect(stateBeforeSave?.hasForm).toBe(true);
+        expect(stateBeforeSave?.formText).toContain("button#toast-btn");
+        expect(stateBeforeSave?.formText).not.toContain("0 × 0");
+
+        await saveNote(page, "Too faint on light bg");
+        const grabs = await waitForSavedCount(page, 1);
+        expect(grabs).toHaveLength(1);
+        expect(grabs[0]?.note).toBe("Too faint on light bg");
+        expect(grabs[0]?.element.id).toBe("toast-btn");
+        expect(grabs[0]?.element.text).toBe("Dismissing Toast");
+        expect(grabs[0]?.react).toEqual([{ name: "ToastBanner", source: "src/ToastBanner.tsx:18:4" }]);
+        expect((await getOverlayState(page))?.hasToast).toBe(true);
       },
     );
   });

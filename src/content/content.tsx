@@ -7,9 +7,11 @@ import { type PageAnnotation, pageUrlKey, type Rect } from "../grab/grab.models.
 import {
   accessibleFrameDocuments,
   allFrameElements,
+  type AnimationFreeze,
   type BoxModel,
   boxModel,
   deepestAt,
+  type ElementSnapshot,
   enclosingModalDialog,
   enclosingShadowRoots,
   findOpenAutoPopover,
@@ -18,6 +20,7 @@ import {
   findOverlayMountBoundary,
   type FrameShield,
   frameViewportOffset,
+  freezeAnimations,
   geometry,
   inaccessibleFrameShields,
   isDocumentMountable,
@@ -29,6 +32,7 @@ import {
   scrollElementIntoView,
   scrollFrom,
   shadowOf,
+  snapshotElement,
   step,
 } from "./content.dom.ts";
 import {
@@ -75,6 +79,7 @@ type Target = {
   readonly name: string;
   readonly size: string;
   readonly label: string;
+  readonly snapshot?: ElementSnapshot | undefined;
 };
 type EditingState = { readonly id: string; readonly note: string };
 type Picker = {
@@ -103,6 +108,10 @@ const CAPTURE_EVENTS = [
   "pointerdown",
   "pointerup",
   "pointercancel",
+  "pointerleave",
+  "pointerout",
+  "mouseleave",
+  "mouseout",
   "mousedown",
   "mouseup",
   "click",
@@ -147,6 +156,7 @@ let activeAutoPopover: HTMLElement | null = null;
 let modalDialogEl: HTMLDialogElement | null = null;
 let capturedNotePointer: CapturedNotePointer | null = null;
 let listenersAttached = false;
+let animationFreeze: AnimationFreeze | null = null;
 const frameListeners = new Map<Window, FrameEntry>();
 const frameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
 let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -681,13 +691,27 @@ const hitTest = (x: number, y: number) => {
 };
 
 // Boxes follow the page after the overlay forwards a scroll.
+const isConnectedToPage = (element: Element): boolean => {
+  for (
+    let current: Element | null = element;
+    current;
+    current = current.ownerDocument?.defaultView?.frameElement ?? null
+  ) {
+    if (!current.isConnected) return false;
+  }
+  return true;
+};
+
 const refresh = () => {
   const { active, hovered, selected } = registry.get(pickerAtom);
   if (!active) return;
   // Picking is paused while the note panel is open, so only the selection follows.
   if (selected) {
     clearModalShields();
-    return set({ selected: target(selected.element) });
+    // Keep the last measured rect when an ephemeral element unmounts while typing.
+    if (!isConnectedToPage(selected.element)) return;
+    const next = target(selected.element);
+    return set({ selected: selected.snapshot ? { ...next, snapshot: selected.snapshot } : next });
   }
   const hasOpenModal = findOpenModalDialog(host) !== null;
   const shields = inaccessibleFrameShields(document, host);
@@ -713,14 +737,15 @@ const focusNoteTextarea = (moveCaretToEnd = false) => {
 
 const openTarget = (element: Element | undefined, editing?: EditingState): { ok: boolean; message?: string } => {
   if (!element) return { ok: false, message: "No element selected." };
-  const candidate = target(element);
-  if (candidate.visible.width < 1 || candidate.visible.height < 1) {
+  const base = target(element);
+  if (base.visible.width < 1 || base.visible.height < 1) {
     const message = editing
       ? "That element has no visible area."
       : "That element has no visible area. Pick another one.";
     registry.set(toastAtom, message);
     return { ok: false, message };
   }
+  const candidate: Target = editing ? base : { ...base, snapshot: snapshotElement(element) };
   const wasActive = registry.get(pickerAtom).active;
   if (!wasActive) returnFocus = document.activeElement;
   detachOutlineObservers();
@@ -744,6 +769,7 @@ const openTarget = (element: Element | undefined, editing?: EditingState): { ok:
   }
   clearModalShields();
   setPickerCursor(false);
+  ensureAnimationsFrozen();
   attachListeners();
   promoteHost(mountParent);
   registry.set(pickerAtom, {
@@ -886,6 +912,17 @@ const detachListeners = () => {
   for (const win of Array.from(frameListeners.keys())) detachFrameWindow(win);
 };
 
+const ensureAnimationsFrozen = () => {
+  if (!animationFreeze) animationFreeze = freezeAnimations(host);
+};
+
+const resumeAnimations = () => {
+  if (!animationFreeze) return;
+  const freeze = animationFreeze;
+  animationFreeze = null;
+  freeze.resume();
+};
+
 const start = () => {
   detachOutlineObservers();
   if (registry.get(outlinesAtom).length > 0) registry.set(outlinesAtom, []);
@@ -896,6 +933,7 @@ const start = () => {
   syncModalShields(shields, hasOpenModal);
   promoteHost();
   setPickerCursor(true);
+  ensureAnimationsFrozen();
   attachListeners();
   registry.set(pickerAtom, {
     ...off,
@@ -915,6 +953,7 @@ const stop = () => {
   pointer = undefined;
   activeAutoPopover = null;
   setPickerCursor(false);
+  resumeAnimations();
   registry.set(pickerAtom, off);
   detachListeners();
   if (shouldShowOutlines()) {
@@ -970,7 +1009,8 @@ const save = async (note: string) => {
     }
     return;
   }
-  await saveGrab(selected.element, note, {
+  const snapshot = selected.snapshot ?? snapshotElement(selected.element);
+  await saveGrab(snapshot, note, {
     onStart: () => set({ saving: true, error: undefined }),
     onSaved: () => {
       stop();

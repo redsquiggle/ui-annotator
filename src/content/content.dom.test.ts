@@ -7,6 +7,7 @@ import {
   findOpenModalDialog,
   findOverlayMountBoundary,
   frameViewportOffset,
+  freezeAnimations,
   inaccessibleFrameShields,
   isDocumentMountable,
   isElementRendered,
@@ -16,6 +17,7 @@ import {
   resolveLocator,
   saveGrab,
   scrollElementIntoView,
+  snapshotElement,
 } from "./content.dom.ts";
 
 const withGlobals = async (overrides: Record<string, unknown>, run: () => Promise<void>) => {
@@ -58,11 +60,12 @@ const makeElement = () => {
   return { element, doc, attributes, removed };
 };
 
-test("generates probe attributes and saves without crypto.randomUUID", async () => {
+test("snapshotElement probes React immediately and saveGrab succeeds even after element disconnects", async () => {
   const { element, doc, attributes, removed } = makeElement();
   const events: Array<string> = [];
-  const sent: Array<{ type: string; request: unknown }> = [];
+  const sent: Array<{ type: string; probeAttribute?: string; request?: unknown }> = [];
   const state = { saving: false, error: undefined as string | undefined };
+  let probeObservedTarget = false;
 
   await withGlobals(
     {
@@ -77,10 +80,12 @@ test("generates probe attributes and saves without crypto.randomUUID", async () 
       location: { href: "http://192.168.1.20:3000/settings" },
       chrome: {
         runtime: {
-          sendMessage: async (message: { type: string; request: unknown }) => {
+          sendMessage: async (message: { type: string; probeAttribute?: string; request?: unknown }) => {
             sent.push(message);
-            const { probeAttribute: attr } = Schema.decodeUnknownSync(GrabRequest)(message.request);
-            expect(attributes.get(attr)).toBe("target");
+            if (message.type === "probe") {
+              probeObservedTarget = attributes.get(message.probeAttribute!) === "target";
+              return { ok: true, react: [{ name: "SaveButton", source: "src/SaveButton.tsx:4:1" }] };
+            }
             return { ok: true };
           },
         },
@@ -88,7 +93,15 @@ test("generates probe attributes and saves without crypto.randomUUID", async () 
     },
     async () => {
       expect(probeAttribute()).toBe("data-ui-grab-0a1b2c3d4e5f");
-      await saveGrab(element, "  Check spacing  ", {
+      const snapshot = snapshotElement(element);
+      // Element unmounts before the user finishes typing and clicks Save.
+      (element as { isConnected: boolean }).isConnected = false;
+      expect(await snapshot.react).toEqual([{ name: "SaveButton", source: "src/SaveButton.tsx:4:1" }]);
+      expect(probeObservedTarget).toBe(true);
+      expect(removed).toEqual(["data-ui-grab-0a1b2c3d4e5f"]);
+      expect(attributes.size).toBe(0);
+
+      await saveGrab(snapshot, "  Check spacing  ", {
         onStart: () => {
           state.saving = true;
           state.error = undefined;
@@ -109,19 +122,21 @@ test("generates probe attributes and saves without crypto.randomUUID", async () 
 
   expect(events).toEqual(["start", "saved"]);
   expect(state).toEqual({ saving: false, error: undefined });
-  expect(sent).toHaveLength(1);
-  const decoded = Schema.decodeUnknownSync(GrabRequest)(sent[0]!.request);
-  expect(decoded.probeAttribute).toMatch(/^data-ui-grab-[a-z0-9]+$/);
-  expect(decoded.probeAttribute).toBe("data-ui-grab-0a1b2c3d4e5f");
-  expect(removed).toEqual(["data-ui-grab-0a1b2c3d4e5f"]);
-  expect(attributes.size).toBe(0);
+  expect(sent.map((message) => message.type)).toEqual(["probe", "grab"]);
+  const decoded = Schema.decodeUnknownSync(GrabRequest)(sent[1]!.request);
+  expect(decoded).toEqual({
+    note: "Check spacing",
+    page: { title: "LAN App", url: "http://192.168.1.20:3000/settings" },
+    element: { tag: "button", id: "submit", classes: ["primary"], text: "Submit" },
+    locator: [{ root: "document", xpath: "/button[1]" }],
+    react: [{ name: "SaveButton", source: "src/SaveButton.tsx:4:1" }],
+  });
 });
 
-test("catches save-path failures before attribute assignment and resets saving", async () => {
+test("snapshotElement falls back to empty React metadata on probe errors and saveGrab reports send failures", async () => {
   const { element, doc, removed } = makeElement();
   const state = { saving: false, error: undefined as string | undefined };
   let saved = false;
-  let sentCount = 0;
 
   await withGlobals(
     {
@@ -135,15 +150,16 @@ test("catches save-path failures before attribute assignment and resets saving",
       location: { href: "http://192.168.1.20:3000/settings" },
       chrome: {
         runtime: {
-          sendMessage: async () => {
-            sentCount += 1;
-            return { ok: true };
-          },
+          sendMessage: async () => ({ ok: false, message: "Storage full" }),
         },
       },
     },
     async () => {
-      await saveGrab(element, "Keep my note", {
+      const snapshot = snapshotElement(element);
+      expect(await snapshot.react).toEqual([]);
+      expect(removed).toEqual([]);
+
+      await saveGrab(snapshot, "Keep my note", {
         onStart: () => {
           state.saving = true;
           state.error = undefined;
@@ -160,10 +176,130 @@ test("catches save-path failures before attribute assignment and resets saving",
   );
 
   expect(saved).toBe(false);
-  expect(sentCount).toBe(0);
   expect(state.saving).toBe(false);
-  expect(state.error).toBe("Not saved: Entropy unavailable");
-  expect(removed).toEqual([]);
+  expect(state.error).toBe("Not saved: Storage full");
+});
+
+test("freezeAnimations pauses only running non-excluded animations across shadow roots and frames and resumes them cleanly", async () => {
+  type FakeAnim = {
+    playState: "running" | "paused" | "finished" | "idle";
+    effect: { target: FakeNode | null };
+    pauseCalls: number;
+    playCalls: number;
+    pause: () => void;
+    play: () => void;
+  };
+  const makeAnim = (target: FakeNode | null, playState: FakeAnim["playState"]): FakeAnim => {
+    const anim: FakeAnim = {
+      playState,
+      effect: { target },
+      pauseCalls: 0,
+      playCalls: 0,
+      pause: () => {
+        anim.pauseCalls += 1;
+        anim.playState = "paused";
+      },
+      play: () => {
+        anim.playCalls += 1;
+        anim.playState = "running";
+      },
+    };
+    return anim;
+  };
+
+  type FakeStyle = { textContent: string; attrs: Map<string, string>; removed: boolean; setAttribute: (k: string, v: string) => void; remove: () => void };
+  const makeDocHelpers = (doc: FakeDoc) => {
+    const appended: Array<FakeStyle> = [];
+    const head = { append: (style: FakeStyle) => appended.push(style) };
+    const anims: Array<FakeAnim> = [];
+    Object.assign(doc, {
+      head,
+      documentElement: head,
+      createElement: () => {
+        const style: FakeStyle = {
+          textContent: "",
+          attrs: new Map(),
+          removed: false,
+          setAttribute: (k, v) => style.attrs.set(k, v),
+          remove: () => {
+            style.removed = true;
+          },
+        };
+        return style;
+      },
+      getAnimations: () => anims,
+    });
+    return { appended, anims };
+  };
+
+  const topDoc = makeFakeDoc();
+  const top = makeDocHelpers(topDoc);
+  const excludeHost = makeFakeElement(topDoc, "ui-annotator");
+  const excludeShadow = attachFakeShadow(topDoc, excludeHost);
+  const excludeChild = makeFakeElement(topDoc, "div", { shadowRoot: excludeShadow });
+  const excludeAnim = makeAnim(excludeChild, "running");
+
+  const pageEl = makeFakeElement(topDoc, "div");
+  const runningTopAnim = makeAnim(pageEl, "running");
+  const prePausedTopAnim = makeAnim(pageEl, "paused");
+  top.anims.push(excludeAnim, runningTopAnim, prePausedTopAnim);
+
+  const shadowHost = makeFakeElement(topDoc, "my-toast");
+  const closedShadow = attachFakeShadow(topDoc, shadowHost);
+  const shadowChild = makeFakeElement(topDoc, "div", { shadowRoot: closedShadow });
+  const shadowStyles: Array<FakeStyle> = [];
+  const shadowRunningAnim = makeAnim(shadowChild, "running");
+  Object.assign(closedShadow, {
+    append: (style: FakeStyle) => shadowStyles.push(style),
+    getAnimations: () => [shadowRunningAnim],
+  });
+
+  const frameDoc = makeFakeDoc();
+  const frame = makeDocHelpers(frameDoc);
+  const frameEl = makeFakeElement(frameDoc, "span");
+  const frameRunningAnim = makeAnim(frameEl, "running");
+  frame.anims.push(frameRunningAnim);
+  Object.assign(makeFakeElement(topDoc, "iframe"), { contentDocument: frameDoc });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: { dom: { openOrClosedShadowRoot: (node: FakeNode) => node.shadow ?? null } },
+    },
+    async () => {
+      const freeze = freezeAnimations(excludeHost as unknown as Element);
+
+      expect(runningTopAnim.pauseCalls).toBe(1);
+      expect(shadowRunningAnim.pauseCalls).toBe(1);
+      expect(frameRunningAnim.pauseCalls).toBe(1);
+      expect(prePausedTopAnim.pauseCalls).toBe(0);
+      expect(excludeAnim.pauseCalls).toBe(0);
+
+      for (const injected of [top.appended[0], shadowStyles[0], frame.appended[0]]) {
+        expect(injected).toBeDefined();
+        expect(injected!.textContent).toContain("animation-play-state: paused !important");
+        expect(injected!.textContent).not.toContain("transition-duration");
+        expect(injected!.textContent).toContain(":not(ui-annotator)");
+        expect(injected!.removed).toBe(false);
+      }
+
+      // Page finishes/cancels one animation while frozen; resume must not restart it.
+      frameRunningAnim.playState = "idle";
+
+      freeze.resume();
+      freeze.resume(); // idempotent
+
+      expect(top.appended[0]!.removed).toBe(true);
+      expect(shadowStyles[0]!.removed).toBe(true);
+      expect(frame.appended[0]!.removed).toBe(true);
+      expect(runningTopAnim.playCalls).toBe(1);
+      expect(shadowRunningAnim.playCalls).toBe(1);
+      expect(frameRunningAnim.playCalls).toBe(0);
+      expect(prePausedTopAnim.playCalls).toBe(0);
+      expect(excludeAnim.playCalls).toBe(0);
+    },
+  );
 });
 
 type FakeNode = {

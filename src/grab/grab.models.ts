@@ -28,6 +28,15 @@ export const ReactComponent = Schema.Struct({
 });
 export const ReactComponents = Schema.Array(ReactComponent).check(Schema.isMaxLength(12));
 export type ReactComponent = typeof ReactComponent.Type;
+export type ReactComponents = typeof ReactComponents.Type;
+
+export const ProbeAttribute = Schema.String.check(Schema.isPattern(/^data-ui-grab-[a-z0-9]+$/));
+
+/** Sent on selection so React fiber metadata is captured while the element is connected. */
+export const ProbeRequest = Schema.Struct({
+  probeAttribute: ProbeAttribute,
+});
+export type ProbeRequest = typeof ProbeRequest.Type;
 
 export const ElementSummary = Schema.Struct({
   tag: Text(100),
@@ -45,8 +54,8 @@ export const GrabRequest = Schema.Struct({
   page: Schema.Struct({ title: Text(500), url: Text(4000) }),
   element: ElementSummary,
   locator: Schema.Array(LocatorHop),
-  /** Attribute the content script set on the target and every frame/shadow host above it. */
-  probeAttribute: Schema.String.check(Schema.isPattern(/^data-ui-grab-[a-z0-9]+$/)),
+  /** Probed at selection time while the element was still connected; untrusted, bounded on decode. */
+  react: ReactComponents,
 });
 export type GrabRequest = typeof GrabRequest.Type;
 

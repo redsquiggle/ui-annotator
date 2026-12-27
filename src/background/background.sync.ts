@@ -8,6 +8,7 @@ import {
   grabStorageKey,
   type PageAnnotation,
   pageUrlKey,
+  ProbeRequest,
   ReactComponents,
   UpdateGrabNoteRequest,
 } from "../grab/grab.models.ts";
@@ -22,6 +23,7 @@ import {
 import { probeReact } from "./react.probe.ts";
 
 const decodeRequest = Schema.decodeUnknownSync(GrabRequest);
+const decodeProbeRequest = Schema.decodeUnknownSync(ProbeRequest);
 const decodeUpdateRequest = Schema.decodeUnknownSync(UpdateGrabNoteRequest);
 const decodeDeleteRequest = Schema.decodeUnknownSync(DeleteGrabRequest);
 const decodeGrab = Schema.decodeUnknownOption(Grab);
@@ -39,27 +41,31 @@ export const annotationsForUrl = (grabs: ReadonlyArray<Grab>, url: string): Arra
     .map(({ id, note, locator }) => ({ id, note, locator }));
 };
 
-const requireTopFrame = (sender: chrome.runtime.MessageSender) => {
+const requireTopFrame = (sender: chrome.runtime.MessageSender): chrome.tabs.Tab & { readonly id: number } => {
   const tab = sender.tab;
   if (tab?.id === undefined || sender.frameId !== 0) {
     throw new Error("Grabs can only be modified from a page's top frame.");
   }
-  return tab;
+  return tab as chrome.tabs.Tab & { readonly id: number };
 };
 
-export const saveGrab = async (message: unknown, sender: chrome.runtime.MessageSender) => {
-  const tab = sender.tab;
-  if (tab?.id === undefined || sender.frameId !== 0) {
-    throw new Error("Grabs can only be saved from a page's top frame.");
-  }
-  const request = decodeRequest(message);
-
-  // Enrichment only: a page without React, or a failed probe, still yields a grab.
+export const probeElement = async (
+  message: unknown,
+  sender: chrome.runtime.MessageSender,
+): Promise<ReactComponents> => {
+  const tab = requireTopFrame(sender);
+  const request = decodeProbeRequest(message);
+  // Enrichment only: a page without React, or a failed probe, still yields [].
   const probed = await chrome.scripting
     .executeScript({ target: { tabId: tab.id }, world: "MAIN", func: probeReact, args: [request.probeAttribute] })
     .then(([result]) => result?.result)
     .catch(() => undefined);
-  const react = Option.getOrElse(decodeReact(probed), () => []);
+  return Option.getOrElse(decodeReact(probed), () => []);
+};
+
+export const saveGrab = async (message: unknown, sender: chrome.runtime.MessageSender) => {
+  requireTopFrame(sender);
+  const request = decodeRequest(message);
 
   const grab: Grab = {
     id: crypto.randomUUID(),
@@ -68,7 +74,7 @@ export const saveGrab = async (message: unknown, sender: chrome.runtime.MessageS
     page: request.page,
     element: request.element,
     locator: request.locator,
-    react,
+    react: request.react,
   };
   await setWithQuotaCompaction({ [grabStorageKey(grab.id)]: encodeGrab(grab) }).catch(() => {
     throw new Error("Couldn't save on this device. Try again.");

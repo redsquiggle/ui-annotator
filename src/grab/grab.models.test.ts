@@ -3,8 +3,10 @@ import { Schema } from "effect";
 
 import {
   DeleteGrabRequest,
+  GrabRequest,
   PageAnnotation,
   pageUrlKey,
+  ProbeRequest,
   UpdateGrabNoteRequest,
 } from "./grab.models.ts";
 
@@ -43,4 +45,26 @@ test("PageAnnotation, UpdateGrabNoteRequest, and DeleteGrabRequest enforce bound
   ).toThrow();
 
   expect(Schema.decodeUnknownSync(DeleteGrabRequest)({ id: "grab-1" })).toEqual({ id: "grab-1" });
+});
+
+test("ProbeRequest and GrabRequest validate probe attributes and snapshotted React metadata", () => {
+  expect(Schema.decodeUnknownSync(ProbeRequest)({ probeAttribute: "data-ui-grab-0a1b2c" })).toEqual({
+    probeAttribute: "data-ui-grab-0a1b2c",
+  });
+  expect(() => Schema.decodeUnknownSync(ProbeRequest)({ probeAttribute: "invalid" })).toThrow();
+
+  const request = {
+    note: "Fix toast fade",
+    page: { title: "App", url: "https://example.test/" },
+    element: { tag: "button", id: "toast", classes: ["toast"] },
+    locator: [{ root: "document" as const, xpath: "/html[1]/body[1]/button[1]" }],
+    react: [{ name: "Toast", source: "src/Toast.tsx:12:4" }],
+  };
+  expect(Schema.decodeUnknownSync(GrabRequest)(request)).toEqual(request);
+  expect(() =>
+    Schema.decodeUnknownSync(GrabRequest)({
+      ...request,
+      react: Array.from({ length: 13 }, (_, i) => ({ name: `Comp${i}` })),
+    }),
+  ).toThrow();
 });

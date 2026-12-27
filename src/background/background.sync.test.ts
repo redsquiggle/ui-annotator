@@ -7,6 +7,8 @@ import {
   clearTabSyncGeneration,
   deleteGrab,
   isHttpUrl,
+  probeElement,
+  saveGrab,
   syncAllTabAnnotations,
   syncTabAnnotations,
   togglePickerOnTab,
@@ -520,4 +522,58 @@ test("syncAllTabAnnotations skips a stale batch tab when a direct navigation syn
       clearTabSyncGeneration(30);
     },
   );
+});
+
+test("probeElement validates React metadata in MAIN world and saveGrab persists snapshot without re-probing", async () => {
+  await withMockChrome({}, {}, async (data) => {
+    const scriptCalls: Array<{ world?: string; args?: ReadonlyArray<unknown> }> = [];
+    let nextResult: unknown = [{ name: "ToastCard", source: "src/ToastCard.tsx:8:2" }];
+    let shouldReject = false;
+
+    chrome.scripting.executeScript = (async (injection: {
+      world?: string;
+      args?: ReadonlyArray<unknown>;
+    }) => {
+      scriptCalls.push({ world: injection.world, args: injection.args });
+      if (shouldReject) throw new Error("Frame gone");
+      return [{ frameId: 0, documentId: "doc-42", result: nextResult }];
+    }) as typeof chrome.scripting.executeScript;
+
+    const topSender = { tab: { id: 42 } as chrome.tabs.Tab, frameId: 0 };
+    const found = await probeElement({ probeAttribute: "data-ui-grab-abc123" }, topSender);
+    expect(found).toEqual([{ name: "ToastCard", source: "src/ToastCard.tsx:8:2" }]);
+    expect(scriptCalls).toEqual([{ world: "MAIN", args: ["data-ui-grab-abc123"] }]);
+
+    // Invalid probe payload falls back to [].
+    nextResult = [{ bad: true }];
+    expect(await probeElement({ probeAttribute: "data-ui-grab-abc123" }, topSender)).toEqual([]);
+
+    // Failed MAIN-world execution falls back to [].
+    shouldReject = true;
+    expect(await probeElement({ probeAttribute: "data-ui-grab-abc123" }, topSender)).toEqual([]);
+
+    // Subframes and invalid probe attributes are rejected.
+    await expect(
+      probeElement({ probeAttribute: "data-ui-grab-abc123" }, { tab: { id: 42 } as chrome.tabs.Tab, frameId: 1 }),
+    ).rejects.toThrow("top frame");
+    await expect(probeElement({ probeAttribute: "bad-attr" }, topSender)).rejects.toThrow();
+
+    // saveGrab validates and persists request.react directly without calling executeScript again.
+    scriptCalls.length = 0;
+    await saveGrab(
+      {
+        note: "Toast disappears quickly",
+        page: { title: "App", url: "https://example.test/dashboard" },
+        element: { tag: "div", id: "toast", classes: ["toast"], text: "Saved" },
+        locator: [{ root: "document", xpath: "/html[1]/body[1]/div[1]" }],
+        react: [{ name: "ToastCard", source: "src/ToastCard.tsx:8:2" }],
+      },
+      topSender,
+    );
+    expect(scriptCalls).toHaveLength(0);
+    const savedValues = Object.values(data) as Array<Grab>;
+    expect(savedValues).toHaveLength(1);
+    expect(savedValues[0]?.react).toEqual([{ name: "ToastCard", source: "src/ToastCard.tsx:8:2" }]);
+    expect(savedValues[0]?.note).toBe("Toast disappears quickly");
+  });
 });

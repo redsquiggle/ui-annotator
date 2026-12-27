@@ -8,6 +8,7 @@ import { SETTINGS_STORAGE_KEY } from "../settings/settings.models.ts";
 import {
   clearTabSyncGeneration,
   deleteGrab,
+  probeElement,
   saveGrab,
   syncAllTabAnnotations,
   syncTabAnnotations,
@@ -121,6 +122,17 @@ const respondAsync = (run: () => Promise<void>, respond: (response: unknown) => 
 };
 
 chrome.runtime.onMessage.addListener((message: { type?: unknown; request?: unknown }, sender, respond) => {
+  if (message.type === "probe") {
+    probeElement(message, sender).then(
+      (react) => respond({ ok: true, react }),
+      (error: unknown) =>
+        respond({
+          ok: false,
+          message: error instanceof Error ? error.message : String(error),
+        }),
+    );
+    return true;
+  }
   if (message.type === "grab") return respondAsync(() => saveGrab(message.request, sender), respond);
   if (message.type === "update-grab-note") return respondAsync(() => updateGrabNote(message.request, sender), respond);
   if (message.type === "delete-grab") return respondAsync(() => deleteGrab(message.request, sender), respond);
