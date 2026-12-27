@@ -302,6 +302,192 @@ test("freezeAnimations pauses only running non-excluded animations across shadow
   );
 });
 
+test("freezeAnimations discovers dynamically added shadow roots and reloaded same-origin frames and cleans up on resume", async () => {
+  type FakeAnim = {
+    playState: "running" | "paused" | "finished" | "idle";
+    effect: { target: FakeNode | null };
+    pauseCalls: number;
+    playCalls: number;
+    pause: () => void;
+    play: () => void;
+  };
+  const makeAnim = (target: FakeNode | null, playState: FakeAnim["playState"]): FakeAnim => {
+    const anim: FakeAnim = {
+      playState,
+      effect: { target },
+      pauseCalls: 0,
+      playCalls: 0,
+      pause: () => {
+        anim.pauseCalls += 1;
+        anim.playState = "paused";
+      },
+      play: () => {
+        anim.playCalls += 1;
+        anim.playState = "running";
+      },
+    };
+    return anim;
+  };
+
+  type FakeStyle = { textContent: string; attrs: Map<string, string>; removed: boolean; setAttribute: (k: string, v: string) => void; remove: () => void };
+  const makeStyle = (): FakeStyle => ({
+    textContent: "",
+    attrs: new Map(),
+    removed: false,
+    setAttribute(k, v) {
+      this.attrs.set(k, v);
+    },
+    remove() {
+      this.removed = true;
+    },
+  });
+
+  const makeDocHelpers = (doc: FakeDoc) => {
+    const appended: Array<FakeStyle> = [];
+    const head = { append: (style: FakeStyle) => appended.push(style) };
+    const anims: Array<FakeAnim> = [];
+    Object.assign(doc, {
+      head,
+      documentElement: head,
+      createElement: () => makeStyle(),
+      getAnimations: () => anims,
+    });
+    return { appended, anims };
+  };
+
+  type FakeObserverInstance = {
+    target: unknown;
+    disconnected: boolean;
+    callback: (records: Array<{ addedNodes: Array<unknown> }>) => void;
+    observe: (target: unknown) => void;
+    disconnect: () => void;
+  };
+  const observers: Array<FakeObserverInstance> = [];
+  class FakeMutationObserver {
+    target: unknown = null;
+    disconnected = false;
+    callback: (records: Array<{ addedNodes: Array<unknown> }>) => void;
+    constructor(callback: (records: Array<{ addedNodes: Array<unknown> }>) => void) {
+      this.callback = callback;
+      observers.push(this);
+    }
+    observe(target: unknown) {
+      this.target = target;
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const topDoc = makeFakeDoc();
+  const top = makeDocHelpers(topDoc);
+  const excludeHost = makeFakeElement(topDoc, "ui-annotator");
+  attachFakeShadow(topDoc, excludeHost);
+
+  const loadListeners = new Map<string, Array<(event: Event) => void>>();
+  const initialFrameDoc = makeFakeDoc();
+  const initialFrame = makeDocHelpers(initialFrameDoc);
+  const iframe = Object.assign(makeFakeElement(topDoc, "iframe"), {
+    contentDocument: initialFrameDoc,
+    addEventListener: (type: string, listener: (event: Event) => void) => {
+      const list = loadListeners.get(type) ?? [];
+      list.push(listener);
+      loadListeners.set(type, list);
+    },
+    removeEventListener: (type: string, listener: (event: Event) => void) => {
+      const list = loadListeners.get(type) ?? [];
+      const idx = list.indexOf(listener);
+      if (idx !== -1) list.splice(idx, 1);
+      loadListeners.set(type, list);
+    },
+  });
+
+  await withGlobals(
+    {
+      document: topDoc,
+      MutationObserver: FakeMutationObserver,
+      NodeFilter: { SHOW_ELEMENT: 1 },
+      chrome: { dom: { openOrClosedShadowRoot: (node: FakeNode) => node.shadow ?? null } },
+    },
+    async () => {
+      const freeze = freezeAnimations(excludeHost as unknown as Element);
+      expect(top.appended).toHaveLength(1);
+      expect(initialFrame.appended).toHaveLength(1);
+      expect(loadListeners.get("load")?.length).toBe(1);
+
+      // Dynamically append a closed shadow-root toast after activation.
+      const lateToast = makeFakeElement(topDoc, "late-toast");
+      const lateShadow = attachFakeShadow(topDoc, lateToast);
+      const lateInner = makeFakeElement(topDoc, "div", { shadowRoot: lateShadow });
+      const lateAnim = makeAnim(lateInner, "running");
+      const lateStyles: Array<FakeStyle> = [];
+      let stylePresentWhenPaused = false;
+      const origPause = lateAnim.pause;
+      lateAnim.pause = () => {
+        stylePresentWhenPaused = lateStyles.length > 0;
+        origPause();
+      };
+      Object.assign(lateShadow, {
+        append: (style: FakeStyle) => lateStyles.push(style),
+        getAnimations: () => [lateAnim],
+      });
+
+      const docObserver = observers.find((obs) => obs.target === topDoc)!;
+      docObserver.callback([{ addedNodes: [lateToast] }]);
+
+      expect(lateAnim.pauseCalls).toBe(1);
+      expect(stylePresentWhenPaused).toBe(false);
+      expect(lateStyles).toHaveLength(1);
+      expect(lateStyles[0]!.removed).toBe(false);
+      expect(observers.some((obs) => obs.target === lateShadow)).toBe(true);
+
+      // Simulate same-origin iframe navigation to a replacement document via frame load event.
+      const nextFrameDoc = makeFakeDoc();
+      const nextFrame = makeDocHelpers(nextFrameDoc);
+      const nextFrameEl = makeFakeElement(nextFrameDoc, "span");
+      const nextFrameAnim = makeAnim(nextFrameEl, "running");
+      nextFrame.anims.push(nextFrameAnim);
+      iframe.contentDocument = nextFrameDoc;
+      for (const listener of loadListeners.get("load") ?? []) {
+        listener({ currentTarget: iframe } as unknown as Event);
+      }
+
+      expect(nextFrameAnim.pauseCalls).toBe(1);
+      expect(nextFrame.appended).toHaveLength(1);
+      expect(nextFrame.appended[0]!.removed).toBe(false);
+
+      // Simulate another navigation handled via refresh() hook (e.g. from content.tsx onFrameLoad).
+      const thirdFrameDoc = makeFakeDoc();
+      const thirdFrame = makeDocHelpers(thirdFrameDoc);
+      const thirdFrameEl = makeFakeElement(thirdFrameDoc, "p");
+      const thirdFrameAnim = makeAnim(thirdFrameEl, "running");
+      thirdFrame.anims.push(thirdFrameAnim);
+      iframe.contentDocument = thirdFrameDoc;
+      freeze.refresh();
+
+      expect(thirdFrameAnim.pauseCalls).toBe(1);
+      expect(thirdFrame.appended).toHaveLength(1);
+
+      // Additions targeting excludeHost are ignored.
+      const excludeShadow = excludeHost.shadow!;
+      docObserver.callback([{ addedNodes: [excludeHost] }]);
+      expect(observers.some((obs) => obs.target === excludeShadow)).toBe(false);
+
+      freeze.resume();
+      freeze.resume();
+
+      expect(observers.every((obs) => obs.disconnected)).toBe(true);
+      expect(loadListeners.get("load")?.length).toBe(0);
+      expect(lateStyles[0]!.removed).toBe(true);
+      expect(nextFrame.appended[0]!.removed).toBe(true);
+      expect(thirdFrame.appended[0]!.removed).toBe(true);
+      expect(lateAnim.playCalls).toBe(1);
+      expect(nextFrameAnim.playCalls).toBe(1);
+      expect(thirdFrameAnim.playCalls).toBe(1);
+    },
+  );
+});
+
 type FakeNode = {
   localName: string;
   namespaceURI: string;
@@ -347,8 +533,9 @@ const makeFakeDoc = () => {
     querySelector: (selector) => doc.nodes.find((node) => node.matches(selector)) ?? null,
     querySelectorAll: (selector) => doc.nodes.filter((node) => node.matches(selector)),
     createTreeWalker: (root) => {
+      const nodes = "nodes" in root ? root.nodes : [];
       let index = 0;
-      return { nextNode: () => root.nodes[index++] ?? null };
+      return { nextNode: () => nodes[index++] ?? null };
     },
   };
   return doc;

@@ -150,6 +150,13 @@ type FrameEntry = { readonly doc: Document; readonly handler: (event: Event) => 
 type OutlineFrameEntry = { readonly doc: Document; readonly onScroll: () => void; readonly onResize: () => void };
 type CapturedNotePointer = { readonly pointerId: number; readonly button: HTMLButtonElement | null };
 
+type SavedShadowFocus = {
+  readonly element: HTMLElement;
+  readonly selectionStart?: number | null;
+  readonly selectionEnd?: number | null;
+  readonly selectionDirection?: "forward" | "backward" | "none" | null;
+};
+
 let pointer: { x: number; y: number } | undefined;
 let returnFocus: Element | null = null;
 let activeAutoPopover: HTMLElement | null = null;
@@ -157,6 +164,9 @@ let modalDialogEl: HTMLDialogElement | null = null;
 let capturedNotePointer: CapturedNotePointer | null = null;
 let listenersAttached = false;
 let animationFreeze: AnimationFreeze | null = null;
+let hostDetachmentObserver: MutationObserver | null = null;
+let mountAncestors: Array<HTMLElement> = [];
+let lastShadowFocus: SavedShadowFocus | null = null;
 const frameListeners = new Map<Window, FrameEntry>();
 const frameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
 let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -702,12 +712,99 @@ const isConnectedToPage = (element: Element): boolean => {
   return true;
 };
 
+const recordShadowFocus = () => {
+  if (!registry.get(pickerAtom).selected) return;
+  const active = shadow.activeElement;
+  if (!(active instanceof HTMLElement) || !active.isConnected) return;
+  if (active instanceof HTMLTextAreaElement) {
+    lastShadowFocus = {
+      element: active,
+      selectionStart: active.selectionStart,
+      selectionEnd: active.selectionEnd,
+      selectionDirection: active.selectionDirection,
+    };
+    return;
+  }
+  lastShadowFocus = { element: active };
+};
+
+const restoreShadowFocus = () => {
+  const saved = lastShadowFocus;
+  const savedEnabled = saved && !(saved.element as { disabled?: boolean }).disabled && saved.element.isConnected;
+  const targetEl = savedEnabled
+    ? saved.element
+    : shadow.querySelector<HTMLElement>("textarea:not([disabled])");
+  if (!targetEl) return;
+  targetEl.focus({ preventScroll: true });
+  if (
+    saved &&
+    targetEl === saved.element &&
+    targetEl instanceof HTMLTextAreaElement &&
+    typeof saved.selectionStart === "number" &&
+    typeof saved.selectionEnd === "number"
+  ) {
+    targetEl.setSelectionRange(
+      saved.selectionStart,
+      saved.selectionEnd,
+      saved.selectionDirection ?? undefined,
+    );
+  }
+};
+
+const collectMountAncestors = (mountParent: HTMLElement): Array<HTMLElement> => {
+  const chain: Array<HTMLElement> = [];
+  for (let current: Element | null = mountParent; current; current = current.parentElement) {
+    if (current === document.body || current === document.documentElement) break;
+    if (current instanceof HTMLElement && current !== host) chain.push(current);
+  }
+  return chain;
+};
+
+const findFallbackMountParent = (): HTMLElement => {
+  for (const ancestor of mountAncestors) {
+    if (!ancestor.isConnected) continue;
+    const safe = findOverlayMountBoundary(ancestor, host);
+    if (safe) return safe;
+  }
+  return document.documentElement;
+};
+
+const detachHostDetachmentObserver = () => {
+  hostDetachmentObserver?.disconnect();
+  hostDetachmentObserver = null;
+};
+
+const repromoteDetachedHost = () => {
+  const state = registry.get(pickerAtom);
+  if (!state.active || !state.selected || host.isConnected) return;
+  if (activeAutoPopover && !isConnectedToPage(activeAutoPopover)) {
+    activeAutoPopover = null;
+  }
+  const fallbackParent = findFallbackMountParent();
+  mountAncestors = collectMountAncestors(fallbackParent);
+  promoteHost(fallbackParent);
+  if (state.useModalDialog && modalDialogEl && modalDialogEl.isConnected && !modalDialogEl.open) {
+    modalDialogEl.showModal();
+  }
+  restoreShadowFocus();
+};
+
+const attachHostDetachmentObserver = () => {
+  detachHostDetachmentObserver();
+  if (typeof MutationObserver !== "function" || !document.documentElement) return;
+  hostDetachmentObserver = new MutationObserver(() => {
+    if (!host.isConnected) repromoteDetachedHost();
+  });
+  hostDetachmentObserver.observe(document.documentElement, { childList: true, subtree: true });
+};
+
 const refresh = () => {
   const { active, hovered, selected } = registry.get(pickerAtom);
   if (!active) return;
   // Picking is paused while the note panel is open, so only the selection follows.
   if (selected) {
     clearModalShields();
+    if (!host.isConnected) repromoteDetachedHost();
     // Keep the last measured rect when an ephemeral element unmounts while typing.
     if (!isConnectedToPage(selected.element)) return;
     const next = target(selected.element);
@@ -771,6 +868,9 @@ const openTarget = (element: Element | undefined, editing?: EditingState): { ok:
   setPickerCursor(false);
   ensureAnimationsFrozen();
   attachListeners();
+  detachHostDetachmentObserver();
+  lastShadowFocus = null;
+  mountAncestors = collectMountAncestors(mountParent);
   promoteHost(mountParent);
   registry.set(pickerAtom, {
     ...off,
@@ -779,6 +879,7 @@ const openTarget = (element: Element | undefined, editing?: EditingState): { ok:
     editing,
     useModalDialog,
   });
+  attachHostDetachmentObserver();
   focusNoteTextarea(editing !== undefined);
   return { ok: true };
 };
@@ -852,6 +953,7 @@ const makeFrameCaptureHandler = (win: Window) => (event: Event) => {
 const onFrameLoad = () => {
   if (!listenersAttached) return;
   syncFrameListeners();
+  animationFreeze?.refresh();
   refresh();
 };
 
@@ -943,6 +1045,9 @@ const start = () => {
 };
 
 const stop = () => {
+  detachHostDetachmentObserver();
+  mountAncestors = [];
+  lastShadowFocus = null;
   closeModalDialog();
   clearModalShields();
   capturedNotePointer = null;
@@ -1337,6 +1442,9 @@ if (!globalThis.uiAnnotatorInitialized) {
   style.textContent = `:host { all: initial; } ${css}`;
   const container = document.createElement("div");
   shadow.append(style, container);
+  for (const type of ["focusin", "input", "keyup", "mouseup", "select"] as const) {
+    shadow.addEventListener(type, recordShadowFocus);
+  }
   document.documentElement.append(host);
   createRoot(container).render(
     <RegistryContext.Provider value={registry}>

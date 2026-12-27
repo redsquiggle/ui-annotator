@@ -738,45 +738,24 @@ const isWithinExcluded = (target: Element | null, excludeHost: Element): boolean
   return false;
 };
 
-const collectAnimationRoots = (
-  root: Document | ShadowRoot,
-  excludeHost: Element,
-  out: Array<Document | ShadowRoot>,
-  seen: Set<Document | ShadowRoot>,
-) => {
-  if (seen.has(root)) return;
-  seen.add(root);
-  out.push(root);
-  const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
-  if (!doc?.createTreeWalker) return;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const element = node as Element;
-    if (element === excludeHost) continue;
-    const shadow = shadowOf(element);
-    if (shadow) collectAnimationRoots(shadow, excludeHost, out, seen);
-    if (isFrame(element)) {
-      const inner = safeFrameDocument(element);
-      if (inner) collectAnimationRoots(inner, excludeHost, out, seen);
-    }
-  }
-};
-
-export type AnimationFreeze = { readonly resume: () => void };
+export type AnimationFreeze = { readonly refresh: () => void; readonly resume: () => void };
 
 /** Pauses running CSS/Web animations across document, shadow roots, and same-origin frames. */
 export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
-  const roots: Array<Document | ShadowRoot> = [];
-  collectAnimationRoots(document, excludeHost, roots, new Set());
-
+  const css = buildFreezeCss(excludeHost.localName.toLowerCase());
+  const seenRoots = new Set<Document | ShadowRoot>();
   const paused = new Set<Animation>();
-  // Pause running animations before injecting styles so CSS animations are captured while still running.
-  for (const root of roots) {
+  const styles = new Set<HTMLStyleElement>();
+  const observers = new Map<Document | ShadowRoot, MutationObserver>();
+  const frameLoadTargets = new Set<Element>();
+  let resumed = false;
+
+  const pauseRunningAnimations = (root: Document | ShadowRoot) => {
     let animations: ReadonlyArray<Animation>;
     try {
       animations = typeof root.getAnimations === "function" ? root.getAnimations() : [];
     } catch {
-      continue;
+      return;
     }
     for (const animation of animations) {
       if (paused.has(animation) || animation.playState !== "running") continue;
@@ -790,31 +769,146 @@ export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
         // Ignore detached or cross-origin animation failures.
       }
     }
-  }
+  };
 
-  const css = buildFreezeCss(excludeHost.localName.toLowerCase());
-  const styles: Array<HTMLStyleElement> = [];
-  for (const root of roots) {
+  const injectFreezeStyle = (root: Document | ShadowRoot) => {
     const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
-    if (!doc || typeof doc.createElement !== "function") continue;
+    if (!doc || typeof doc.createElement !== "function") return;
     const container = root.nodeType === 9 ? ((root as Document).head ?? (root as Document).documentElement) : root;
-    if (!container || typeof container.append !== "function") continue;
+    if (!container || typeof container.append !== "function") return;
     try {
       const style = doc.createElement("style");
       style.setAttribute(FREEZE_STYLE_ATTR, "");
       style.textContent = css;
       container.append(style);
-      styles.push(style);
+      styles.add(style);
     } catch {
       // Ignore frames that disallow stylesheet injection or detached during activation.
     }
-  }
+  };
 
-  let resumed = false;
+  const onFrameLoad = (event: Event) => {
+    if (resumed) return;
+    const frame = event.currentTarget;
+    if (!frame || typeof frame !== "object" || !("nodeType" in frame) || (frame as Node).nodeType !== 1) return;
+    const inner = safeFrameDocument(frame as Element);
+    if (inner) freezeRoot(inner);
+  };
+
+  const watchFrame = (frame: Element) => {
+    if (frameLoadTargets.has(frame) || typeof frame.addEventListener !== "function") return;
+    try {
+      frame.addEventListener("load", onFrameLoad);
+      frameLoadTargets.add(frame);
+    } catch {
+      // Ignore frames that reject listener registration.
+    }
+  };
+
+  const scanElement = (element: Element) => {
+    if (element === excludeHost || isWithinExcluded(element, excludeHost)) return;
+    const shadow = shadowOf(element);
+    if (shadow) freezeRoot(shadow);
+    if (isFrame(element)) {
+      watchFrame(element);
+      const inner = safeFrameDocument(element);
+      if (inner) freezeRoot(inner);
+    }
+  };
+
+  const scanSubtree = (element: Element) => {
+    if (resumed || element === excludeHost || isWithinExcluded(element, excludeHost)) return;
+    scanElement(element);
+    const doc = element.ownerDocument;
+    if (!doc?.createTreeWalker) return;
+    const walker = doc.createTreeWalker(element, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      scanElement(node as Element);
+    }
+  };
+
+  const observeRoot = (root: Document | ShadowRoot) => {
+    if (observers.has(root) || typeof MutationObserver !== "function") return;
+    try {
+      const observer = new MutationObserver((records) => {
+        if (resumed) return;
+        for (const record of records) {
+          for (const node of Array.from(record.addedNodes)) {
+            if (node.nodeType === 1) scanSubtree(node as Element);
+          }
+        }
+      });
+      observer.observe(root, { childList: true, subtree: true });
+      observers.set(root, observer);
+    } catch {
+      // Ignore roots that cannot be observed.
+    }
+  };
+
+  const freezeRoot = (root: Document | ShadowRoot) => {
+    if (resumed || seenRoots.has(root)) return;
+    seenRoots.add(root);
+    // Pause running animations before injecting styles so CSS animations are captured while still running.
+    pauseRunningAnimations(root);
+    injectFreezeStyle(root);
+    observeRoot(root);
+    const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+    if (!doc?.createTreeWalker) return;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      scanElement(node as Element);
+    }
+  };
+
+  const rescanRoot = (root: Document | ShadowRoot, visited: Set<Document | ShadowRoot>) => {
+    if (resumed || visited.has(root)) return;
+    visited.add(root);
+    if (!seenRoots.has(root)) {
+      freezeRoot(root);
+      return;
+    }
+    const doc = root.nodeType === 9 ? (root as Document) : root.ownerDocument;
+    if (!doc?.createTreeWalker) return;
+    const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const element = node as Element;
+      if (element === excludeHost || isWithinExcluded(element, excludeHost)) continue;
+      const shadow = shadowOf(element);
+      if (shadow) rescanRoot(shadow, visited);
+      if (isFrame(element)) {
+        watchFrame(element);
+        const inner = safeFrameDocument(element);
+        if (inner) rescanRoot(inner, visited);
+      }
+    }
+  };
+
+  freezeRoot(document);
+
   return {
+    refresh: () => {
+      if (resumed) return;
+      rescanRoot(document, new Set());
+    },
     resume: () => {
       if (resumed) return;
       resumed = true;
+      for (const observer of observers.values()) {
+        try {
+          observer.disconnect();
+        } catch {
+          // Root may already be detached or cross-origin.
+        }
+      }
+      observers.clear();
+      for (const frame of frameLoadTargets) {
+        try {
+          frame.removeEventListener("load", onFrameLoad);
+        } catch {
+          // Frame may already be detached or cross-origin.
+        }
+      }
+      frameLoadTargets.clear();
       for (const style of styles) {
         try {
           style.remove();
@@ -822,6 +916,7 @@ export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
           // Frame may already be detached or navigated away.
         }
       }
+      styles.clear();
       for (const animation of paused) {
         try {
           if (animation.playState === "paused") animation.play();
@@ -829,8 +924,8 @@ export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
           // Animation target may already be detached or invalidated.
         }
       }
-      styles.length = 0;
       paused.clear();
+      seenRoots.clear();
     },
   };
 };

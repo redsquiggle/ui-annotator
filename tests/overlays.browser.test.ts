@@ -2096,4 +2096,190 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
       },
     );
   });
+
+  test("re-promotes note panel with draft, focus, and caret intact when removable toast container or sole popover unmounts", async () => {
+    await withPage(
+      "/ephemeral-div-toast",
+      `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;height:1400px;">
+          <div id="toast-container">
+            <div id="toast" role="status" style="width:260px;padding:12px 16px;background:#eef;">Archived item</div>
+          </div>
+          <div id="solo-pop" popover="auto" style="margin:120px 0 0 40px;padding:16px;">
+            <button id="pop-btn" type="button">Inside popover</button>
+          </div>
+        </body>
+      </html>`,
+      async (page) => {
+        await injectPicker(page);
+        await clickCenterOf(page, "#toast");
+        await page.keyboard.type("ab");
+        // Place caret between "a" and "b" before the container unmounts.
+        await page.evaluate(() => {
+          const host = document.querySelector("ui-annotator")!;
+          const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+          const textarea = shadow.querySelector("textarea")!;
+          textarea.setSelectionRange(1, 1);
+          textarea.dispatchEvent(new Event("select", { bubbles: true }));
+          document.getElementById("toast-container")!.remove();
+        });
+        await page.waitForTimeout(60);
+
+        const afterRemove = await getOverlayState(page);
+        expect(afterRemove?.popoverOpen).toBe(true);
+        expect(afterRemove?.hasForm).toBe(true);
+        expect(afterRemove?.textareaValue).toBe("ab");
+        expect(afterRemove?.activeTag).toBe("textarea");
+        expect(afterRemove?.formText).toContain("div#toast");
+        expect(afterRemove?.formText).not.toContain("0 × 0");
+        const formBox = await getShadowBox(page, "form");
+        expect(formBox.width).toBeGreaterThan(0);
+        expect(formBox.height).toBeGreaterThan(0);
+
+        await page.keyboard.type("X");
+        const saveBox = await getShadowBox(page, "button[type='submit']");
+        await page.mouse.click(saveBox.x + saveBox.width / 2, saveBox.y + saveBox.height / 2);
+        const grabs = await waitForSavedCount(page, 1);
+        expect(grabs[0]?.note).toBe("aXb");
+        expect(grabs[0]?.element.id).toBe("toast");
+
+        // Also cover a sole open popover="auto" ancestor being removed while typing.
+        await dispatchCommand(page, { type: "toggle-picker" });
+        await page.evaluate(() => (document.getElementById("solo-pop") as HTMLElement).showPopover());
+        await page.waitForTimeout(40);
+        await clickCenterOf(page, "#pop-btn");
+        await page.keyboard.type("draft");
+        await page.evaluate(() => document.getElementById("solo-pop")!.remove());
+        await page.waitForTimeout(60);
+
+        const afterPopoverRemove = await getOverlayState(page);
+        expect(afterPopoverRemove?.popoverOpen).toBe(true);
+        expect(afterPopoverRemove?.hasForm).toBe(true);
+        expect(afterPopoverRemove?.textareaValue).toBe("draft");
+        expect(afterPopoverRemove?.activeTag).toBe("textarea");
+        const popFormBox = await getShadowBox(page, "form");
+        expect(popFormBox.width).toBeGreaterThan(0);
+        expect(popFormBox.height).toBeGreaterThan(0);
+
+        await page.keyboard.type("!");
+        const popSaveBox = await getShadowBox(page, "button[type='submit']");
+        await page.mouse.click(popSaveBox.x + popSaveBox.width / 2, popSaveBox.y + popSaveBox.height / 2);
+        const allGrabs = await waitForSavedCount(page, 2);
+        expect(allGrabs[1]?.note).toBe("draft!");
+        expect(allGrabs[1]?.element.id).toBe("pop-btn");
+      },
+    );
+  });
+
+  test("freezes newly mounted shadow-root toast animations and navigated same-origin iframe documents", async () => {
+    pages.set(
+      "/anim-frame-a",
+      `<!doctype html><html><body><p id="a">Frame A</p></body></html>`,
+    );
+    pages.set(
+      "/anim-frame-b",
+      `<!doctype html>
+      <html>
+        <head>
+          <style>
+            @keyframes slide { from { transform: translateX(0); } to { transform: translateX(40px); } }
+            #frame-anim { width: 40px; height: 20px; background: teal; animation: slide 4s linear infinite; }
+          </style>
+        </head>
+        <body><div id="frame-anim"></div></body>
+      </html>`,
+    );
+    try {
+      await withPage(
+        "/dynamic-freeze-roots",
+        `<!doctype html>
+      <html>
+        <body style="margin:0;padding:40px;">
+          <iframe id="child-frame" src="/anim-frame-a" style="width:300px;height:120px;border:1px solid #ccc;"></iframe>
+        </body>
+      </html>`,
+        async (page) => {
+          await injectPicker(page);
+          await page.waitForTimeout(60);
+
+          // Append a closed shadow-root toast with a running CSS animation after activation.
+          await page.evaluate(() => {
+            const toastHost = document.createElement("dynamic-toast");
+            toastHost.id = "dynamic-toast";
+            const root = toastHost.attachShadow({ mode: "closed" });
+            const style = document.createElement("style");
+            style.textContent = `
+              @keyframes pulse { from { opacity: 1; } to { opacity: 0.2; } }
+              #toast-anim { width: 100px; height: 30px; background: coral; animation: pulse 4s linear infinite; }
+            `;
+            const inner = document.createElement("div");
+            inner.id = "toast-anim";
+            root.append(style, inner);
+            document.body.append(toastHost);
+          });
+
+          // Navigate the same-origin iframe to a document with a running CSS animation.
+          const frame = page.locator("#child-frame");
+          await page.evaluate(() => {
+            (document.getElementById("child-frame") as HTMLIFrameElement).src = "/anim-frame-b";
+          });
+          await frame.evaluate(
+            (el) =>
+              new Promise<void>((resolve) => {
+                const iframe = el as HTMLIFrameElement;
+                if (iframe.contentDocument?.getElementById("frame-anim")) {
+                  resolve();
+                  return;
+                }
+                iframe.addEventListener("load", () => resolve(), { once: true });
+              }),
+          );
+          await page.waitForTimeout(80);
+
+          const frozen = await page.evaluate(() => {
+            const toastHost = document.getElementById("dynamic-toast")!;
+            const root = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(toastHost)!;
+            const toastAnim = root.getElementById("toast-anim")!.getAnimations()[0];
+            const frameDoc = (document.getElementById("child-frame") as HTMLIFrameElement).contentDocument!;
+            const frameAnim = frameDoc.getElementById("frame-anim")!.getAnimations()[0];
+            return {
+              toastStylePresent: root.querySelector("style[data-ui-annotator-freeze]") !== null,
+              toastState: toastAnim?.playState,
+              frameStylePresent: frameDoc.querySelector("style[data-ui-annotator-freeze]") !== null,
+              frameState: frameAnim?.playState,
+            };
+          });
+          expect(frozen.toastStylePresent).toBe(true);
+          expect(frozen.toastState).toBe("paused");
+          expect(frozen.frameStylePresent).toBe(true);
+          expect(frozen.frameState).toBe("paused");
+
+          // Exit cleans up dynamic shadow-root and navigated iframe stylesheets and resumes animations.
+          await page.keyboard.press("Escape");
+          await page.waitForTimeout(80);
+          const resumed = await page.evaluate(() => {
+            const toastHost = document.getElementById("dynamic-toast")!;
+            const root = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(toastHost)!;
+            const toastAnim = root.getElementById("toast-anim")!.getAnimations()[0];
+            const frameDoc = (document.getElementById("child-frame") as HTMLIFrameElement).contentDocument!;
+            const frameAnim = frameDoc.getElementById("frame-anim")!.getAnimations()[0];
+            return {
+              toastStylePresent: root.querySelector("style[data-ui-annotator-freeze]") !== null,
+              toastState: toastAnim?.playState,
+              frameStylePresent: frameDoc.querySelector("style[data-ui-annotator-freeze]") !== null,
+              frameState: frameAnim?.playState,
+            };
+          });
+          expect(resumed.toastStylePresent).toBe(false);
+          expect(resumed.toastState).toBe("running");
+          expect(resumed.frameStylePresent).toBe(false);
+          expect(resumed.frameState).toBe("running");
+        },
+      );
+    } finally {
+      pages.delete("/anim-frame-a");
+      pages.delete("/anim-frame-b");
+    }
+  });
 });
