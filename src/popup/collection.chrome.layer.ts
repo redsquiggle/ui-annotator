@@ -212,16 +212,28 @@ export const sendAnnotationToTab = async <T>(
 };
 
 const DEFAULT_REPROBE_INTERVAL_MS = 750;
+const DEFAULT_PROBE_BACKOFF_MAX_MS = 30_000;
 
-const probeActiveTabGrabs = async (
-  getBlockedKey?: () => string | undefined,
-  setBlockedKey?: (key: string | undefined) => void,
-): Promise<ReadonlySet<string>> => {
+type ProbeBackoff = {
+  readonly key: string;
+  readonly failures: number;
+  readonly retryAt: number;
+};
+
+type ProbeGuard = {
+  readonly isBlocked: (key: string, now: number) => boolean;
+  readonly captureEpoch: () => number;
+  readonly recordFailure: (key: string, epoch: number, now: number) => void;
+  readonly recordSuccess: (key: string, epoch: number) => void;
+};
+
+const probeActiveTabGrabs = async (guard: ProbeGuard): Promise<ReadonlySet<string>> => {
+  const epoch = guard.captureEpoch();
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab?.id === undefined || !isHttpUrl(tab.url)) return new Set();
   const pageKey = pageUrlKey(tab.url);
   const probeKey = `${tab.id}:${pageKey}`;
-  if (getBlockedKey?.() === probeKey) return new Set();
+  if (guard.isBlocked(probeKey, Date.now())) return new Set();
   const grabs = await readGrabs();
   const matching = matchingSavedAnnotations(grabs, tab.url);
   if (matching.length === 0) return new Set();
@@ -234,25 +246,53 @@ const probeActiveTabGrabs = async (
         pageKey,
         annotations: matching.map(({ id, locator }) => ({ id, locator })),
       },
-      { injectIfMissing: true },
+      {
+        injectIfMissing: true,
+        isStale: () => guard.captureEpoch() !== epoch,
+      },
     );
+    if (guard.captureEpoch() !== epoch) return new Set();
     if (!response?.ok || !Array.isArray(response.ids)) return new Set();
+    guard.recordSuccess(probeKey, epoch);
     const allowed = new Set(matching.map(({ id }) => id));
     return new Set(response.ids.filter((id): id is string => typeof id === "string" && allowed.has(id)));
   } catch {
-    setBlockedKey?.(probeKey);
+    guard.recordFailure(probeKey, epoch, Date.now());
     return new Set();
   }
 };
 
-export const renderedGrabIdsStream = (reprobeIntervalMs = DEFAULT_REPROBE_INTERVAL_MS) => {
-  let blockedProbeKey: string | undefined;
+export const renderedGrabIdsStream = (
+  reprobeIntervalMs = DEFAULT_REPROBE_INTERVAL_MS,
+  options?: { readonly backoffBaseMs?: number; readonly backoffMaxMs?: number },
+) => {
+  const backoffBaseMs = options?.backoffBaseMs ?? reprobeIntervalMs;
+  const backoffMaxMs = Math.max(backoffBaseMs, options?.backoffMaxMs ?? DEFAULT_PROBE_BACKOFF_MAX_MS);
+  let blockedProbe: ProbeBackoff | undefined;
+  let resetEpoch = 0;
+  const guard: ProbeGuard = {
+    isBlocked: (key, now) => blockedProbe?.key === key && now < blockedProbe.retryAt,
+    captureEpoch: () => resetEpoch,
+    recordFailure: (key, epoch, now) => {
+      if (epoch !== resetEpoch) return;
+      const failures = blockedProbe?.key === key ? blockedProbe.failures + 1 : 1;
+      const delay = Math.min(backoffMaxMs, backoffBaseMs * 2 ** Math.min(failures - 1, 16));
+      blockedProbe = { key, failures, retryAt: now + delay };
+    },
+    recordSuccess: (key, epoch) => {
+      if (epoch !== resetEpoch) return;
+      if (blockedProbe?.key === key) blockedProbe = undefined;
+    },
+  };
   const events = Stream.callback<void>(
     (queue) =>
       Effect.acquireRelease(
         Effect.sync(() => {
           const refresh = (resetBlocked: boolean) => {
-            if (resetBlocked) blockedProbeKey = undefined;
+            if (resetBlocked) {
+              resetEpoch += 1;
+              blockedProbe = undefined;
+            }
             Queue.offerUnsafe(queue, undefined);
           };
           const onActivated = () => refresh(true);
@@ -287,14 +327,7 @@ export const renderedGrabIdsStream = (reprobeIntervalMs = DEFAULT_REPROBE_INTERV
 
   return events.pipe(
     Stream.mapEffect(() =>
-      attempt(() =>
-        probeActiveTabGrabs(
-          () => blockedProbeKey,
-          (key) => {
-            blockedProbeKey = key;
-          },
-        ),
-      ).pipe(Effect.orElseSucceed((): ReadonlySet<string> => new Set())),
+      attempt(() => probeActiveTabGrabs(guard)).pipe(Effect.orElseSucceed((): ReadonlySet<string> => new Set())),
     ),
     Stream.changesWith(sameIdSet),
   );

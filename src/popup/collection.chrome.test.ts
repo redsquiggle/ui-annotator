@@ -906,6 +906,128 @@ test("renderedGrabIds updates on DOM-only show/hide transitions without tab, foc
   }
 });
 
+test("renderedGrabIds recovers automatically after a transient executeScript failure once backoff elapses and ignores stale rejections after a reset", async () => {
+  const makeEvent = <Args extends unknown[]>() => {
+    const listeners = new Set<(...args: Args) => void>();
+    return {
+      addListener: (listener: (...args: Args) => void) => listeners.add(listener),
+      removeListener: (listener: (...args: Args) => void) => listeners.delete(listener),
+      emit: (...args: Args) => listeners.forEach((listener) => listener(...args)),
+      listeners,
+    };
+  };
+
+  const onActivated = makeEvent<[]>();
+  const onUpdated = makeEvent<[number, { url?: string; status?: string }, { active: boolean }]>();
+  const onFocusChanged = makeEvent<[]>();
+  const onStorageChanged = makeEvent<[Record<string, unknown>, string]>();
+  const grab = makeGrab("retry-1", { page: { title: "Checkout", url: "https://example.test/checkout" } });
+  const storage: Record<string, unknown> = {
+    [grabStorageKey(grab.id)]: grab,
+    [SETTINGS_STORAGE_KEY]: { ...DEFAULT_SETTINGS, showOutlines: false },
+  };
+
+  let failOnce = true;
+  let scriptCalls = 0;
+  let injected = false;
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", {
+    configurable: true,
+    value: {
+      storage: {
+        onChanged: onStorageChanged,
+        local: { get: async () => structuredClone(storage) },
+      },
+      tabs: {
+        onActivated,
+        onUpdated,
+        query: async () => [{ id: 8, url: "https://example.test/checkout" }],
+        sendMessage: async () => {
+          if (!injected) throw new Error("Receiving end does not exist.");
+          return { ok: true, ids: [grab.id] };
+        },
+      },
+      windows: { onFocusChanged },
+      scripting: {
+        executeScript: async ({ func }: { func?: () => unknown }) => {
+          if (func) return [{ frameId: 0, documentId: "doc-8", result: "https://example.test/checkout" }];
+          scriptCalls += 1;
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("Transient injection failure");
+          }
+          injected = true;
+          return [{ frameId: 0, documentId: "doc-8" }];
+        },
+      },
+    },
+  });
+
+  try {
+    // Part 1: Reject the first executeScript once, then recover automatically on timer ticks with NO external events.
+    const seen: Array<Array<string>> = [];
+    await Effect.runPromise(
+      renderedGrabIdsStream(20, { backoffBaseMs: 30, backoffMaxMs: 120 }).pipe(
+        Stream.take(2),
+        Stream.runForEach((ids) => Effect.sync(() => seen.push([...ids]))),
+        Effect.timeout("2 seconds"),
+      ),
+    );
+    expect(seen).toEqual([[], [grab.id]]);
+    expect(scriptCalls).toBe(2);
+
+    // Part 2: A stale rejection completing after a reset event must not block the queued reload probe.
+    injected = false;
+    scriptCalls = 0;
+    let rejectStale!: (error: Error) => void;
+    const staleRejected = new Promise<never>((_, reject) => {
+      rejectStale = reject;
+    });
+    let signalFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      signalFirstStarted = resolve;
+    });
+    let staleInjectIssued = false;
+
+    (globalThis.chrome as typeof chrome).scripting.executeScript = (async ({ func }: { func?: () => unknown }) => {
+      if (func) return [{ frameId: 0, documentId: "doc-8", result: "https://example.test/checkout" }];
+      scriptCalls += 1;
+      if (!staleInjectIssued) {
+        staleInjectIssued = true;
+        signalFirstStarted();
+        return staleRejected;
+      }
+      injected = true;
+      return [{ frameId: 0, documentId: "doc-8" }];
+    }) as typeof chrome.scripting.executeScript;
+
+    const staleSeq: Array<Array<string>> = [];
+    const run = Effect.runPromise(
+      renderedGrabIdsStream(500, { backoffBaseMs: 60_000, backoffMaxMs: 60_000 }).pipe(
+        Stream.take(2),
+        Stream.runForEach((ids) => Effect.sync(() => staleSeq.push([...ids]))),
+        Effect.timeout("2 seconds"),
+      ),
+    );
+
+    await firstStarted;
+    // Trigger reload reset (bumps epoch and clears backoff), THEN reject the older in-flight probe.
+    onUpdated.emit(8, { status: "complete" }, { active: true });
+    rejectStale(new Error("Stale injection failure"));
+    await run;
+
+    expect(staleSeq).toEqual([[], [grab.id]]);
+    expect(scriptCalls).toBe(2);
+    expect(onActivated.listeners.size).toBe(0);
+    expect(onUpdated.listeners.size).toBe(0);
+    expect(onFocusChanged.listeners.size).toBe(0);
+    expect(onStorageChanged.listeners.size).toBe(0);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "chrome", previous);
+    else Reflect.deleteProperty(globalThis, "chrome");
+  }
+});
+
 test("openGrabOnPage injects when needed, fails cleanly on missing element without re-injecting, and rejects restricted or mismatched tabs", async () => {
   const grab = makeGrab("g1", { page: { title: "Checkout", url: "https://example.test/checkout#hash" } });
   const expectedKey = pageUrlKey(grab.page.url);
