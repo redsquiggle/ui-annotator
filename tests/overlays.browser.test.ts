@@ -2106,6 +2106,9 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
           <div id="toast-container">
             <div id="toast" role="status" style="width:260px;padding:12px 16px;background:#eef;">Archived item</div>
           </div>
+          <div id="btn-toast-container">
+            <div id="btn-toast" role="status" style="width:260px;padding:12px 16px;background:#efe;">Button focus toast</div>
+          </div>
           <div id="solo-pop" popover="auto" style="margin:120px 0 0 40px;padding:16px;">
             <button id="pop-btn" type="button">Inside popover</button>
           </div>
@@ -2114,35 +2117,92 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
       async (page) => {
         await injectPicker(page);
         await clickCenterOf(page, "#toast");
-        await page.keyboard.type("ab");
-        // Place caret between "a" and "b" before the container unmounts.
-        await page.evaluate(() => {
+        await page.keyboard.type("hello world");
+        // Double-click "world" via real user input (no synthetic select event) and replace it.
+        const dblClickPoint = await page.evaluate(() => {
           const host = document.querySelector("ui-annotator")!;
           const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
           const textarea = shadow.querySelector("textarea")!;
-          textarea.setSelectionRange(1, 1);
-          textarea.dispatchEvent(new Event("select", { bubbles: true }));
+          const rect = textarea.getBoundingClientRect();
+          const style = getComputedStyle(textarea);
+          const canvas = document.createElement("canvas");
+          const ctx = canvas.getContext("2d")!;
+          ctx.font = style.font;
+          const prefixWidth = ctx.measureText("hello wo").width;
+          const paddingLeft = Number.parseFloat(style.paddingLeft) || 0;
+          const paddingTop = Number.parseFloat(style.paddingTop) || 0;
+          const lineHeight = Number.parseFloat(style.lineHeight) || 18;
+          return { x: rect.x + paddingLeft + prefixWidth, y: rect.y + paddingTop + lineHeight / 2 };
+        });
+        await page.mouse.dblclick(dblClickPoint.x, dblClickPoint.y);
+        const beforeReplace = await page.evaluate(() => {
+          const host = document.querySelector("ui-annotator")!;
+          const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+          const textarea = shadow.querySelector("textarea")!;
+          return { start: textarea.selectionStart, end: textarea.selectionEnd };
+        });
+        expect(beforeReplace).toEqual({ start: 6, end: 11 });
+
+        await page.keyboard.type("X");
+        const beforeRemove = await page.evaluate(() => {
+          const host = document.querySelector("ui-annotator")!;
+          const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+          const textarea = shadow.querySelector("textarea")!;
+          return { value: textarea.value, start: textarea.selectionStart, end: textarea.selectionEnd };
+        });
+        expect(beforeRemove).toEqual({ value: "hello X", start: 7, end: 7 });
+
+        await page.evaluate(() => {
           document.getElementById("toast-container")!.remove();
         });
         await page.waitForTimeout(60);
 
         const afterRemove = await getOverlayState(page);
+        const afterRemoveSelection = await page.evaluate(() => {
+          const host = document.querySelector("ui-annotator")!;
+          const shadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(host)!;
+          const textarea = shadow.querySelector("textarea")!;
+          return { start: textarea.selectionStart, end: textarea.selectionEnd };
+        });
         expect(afterRemove?.popoverOpen).toBe(true);
         expect(afterRemove?.hasForm).toBe(true);
-        expect(afterRemove?.textareaValue).toBe("ab");
+        expect(afterRemove?.textareaValue).toBe("hello X");
         expect(afterRemove?.activeTag).toBe("textarea");
+        expect(afterRemoveSelection).toEqual({ start: 7, end: 7 });
         expect(afterRemove?.formText).toContain("div#toast");
         expect(afterRemove?.formText).not.toContain("0 × 0");
         const formBox = await getShadowBox(page, "form");
         expect(formBox.width).toBeGreaterThan(0);
         expect(formBox.height).toBeGreaterThan(0);
 
-        await page.keyboard.type("X");
+        await page.keyboard.type("Y");
         const saveBox = await getShadowBox(page, "button[type='submit']");
         await page.mouse.click(saveBox.x + saveBox.width / 2, saveBox.y + saveBox.height / 2);
         const grabs = await waitForSavedCount(page, 1);
-        expect(grabs[0]?.note).toBe("aXb");
+        expect(grabs[0]?.note).toBe("hello XY");
         expect(grabs[0]?.element.id).toBe("toast");
+
+        // Verify focus stays on a focused shadow button when its toast container unmounts.
+        await dispatchCommand(page, { type: "toggle-picker" });
+        await clickCenterOf(page, "#btn-toast");
+        await page.keyboard.type("keep");
+        await page.keyboard.press("Tab");
+        const beforeButtonUnmount = await getOverlayState(page);
+        expect(beforeButtonUnmount?.activeTag).toBe("button");
+        expect(beforeButtonUnmount?.activeText).toBeTruthy();
+
+        await page.evaluate(() => {
+          document.getElementById("btn-toast-container")!.remove();
+        });
+        await page.waitForTimeout(60);
+
+        const afterButtonUnmount = await getOverlayState(page);
+        expect(afterButtonUnmount?.popoverOpen).toBe(true);
+        expect(afterButtonUnmount?.textareaValue).toBe("keep");
+        expect(afterButtonUnmount?.activeTag).toBe("button");
+        expect(afterButtonUnmount?.activeText).toBe(beforeButtonUnmount?.activeText);
+        await page.keyboard.press("Escape");
+        await page.waitForTimeout(40);
 
         // Also cover a sole open popover="auto" ancestor being removed while typing.
         await dispatchCommand(page, { type: "toggle-picker" });
@@ -2196,6 +2256,7 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
         `<!doctype html>
       <html>
         <body style="margin:0;padding:40px;">
+          <div id="existing-host"></div>
           <iframe id="child-frame" src="/anim-frame-a" style="width:300px;height:120px;border:1px solid #ccc;"></iframe>
         </body>
       </html>`,
@@ -2203,8 +2264,20 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
           await injectPicker(page);
           await page.waitForTimeout(60);
 
-          // Append a closed shadow-root toast with a running CSS animation after activation.
+          // Attach a closed shadow root with a running animation to an already connected host
+          // AND append a new closed shadow-root toast after activation.
           await page.evaluate(() => {
+            const existingHost = document.getElementById("existing-host")!;
+            const existingRoot = existingHost.attachShadow({ mode: "closed" });
+            const existingStyle = document.createElement("style");
+            existingStyle.textContent = `
+              @keyframes bob { from { transform: translateY(0); } to { transform: translateY(20px); } }
+              #existing-anim { width: 100px; height: 30px; background: steelblue; animation: bob 4s linear infinite; }
+            `;
+            const existingInner = document.createElement("div");
+            existingInner.id = "existing-anim";
+            existingRoot.append(existingStyle, existingInner);
+
             const toastHost = document.createElement("dynamic-toast");
             toastHost.id = "dynamic-toast";
             const root = toastHost.attachShadow({ mode: "closed" });
@@ -2218,6 +2291,26 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
             root.append(style, inner);
             document.body.append(toastHost);
           });
+
+          // Wait for periodic discovery and assert BOTH shadow roots freeze BEFORE navigating the iframe.
+          await page.waitForTimeout(250);
+          const frozenBeforeNav = await page.evaluate(() => {
+            const getShadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot;
+            const existingRoot = getShadow(document.getElementById("existing-host")!)!;
+            const existingAnim = existingRoot.getElementById("existing-anim")!.getAnimations()[0];
+            const toastRoot = getShadow(document.getElementById("dynamic-toast")!)!;
+            const toastAnim = toastRoot.getElementById("toast-anim")!.getAnimations()[0];
+            return {
+              existingStylePresent: existingRoot.querySelector("style[data-ui-annotator-freeze]") !== null,
+              existingState: existingAnim?.playState,
+              toastStylePresent: toastRoot.querySelector("style[data-ui-annotator-freeze]") !== null,
+              toastState: toastAnim?.playState,
+            };
+          });
+          expect(frozenBeforeNav.existingStylePresent).toBe(true);
+          expect(frozenBeforeNav.existingState).toBe("paused");
+          expect(frozenBeforeNav.toastStylePresent).toBe(true);
+          expect(frozenBeforeNav.toastState).toBe("paused");
 
           // Navigate the same-origin iframe to a document with a running CSS animation.
           const frame = page.locator("#child-frame");
@@ -2237,40 +2330,39 @@ describe("UI Annotator overlay regression suite (built dist/content.js)", () => 
           );
           await page.waitForTimeout(80);
 
-          const frozen = await page.evaluate(() => {
-            const toastHost = document.getElementById("dynamic-toast")!;
-            const root = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(toastHost)!;
-            const toastAnim = root.getElementById("toast-anim")!.getAnimations()[0];
+          const frozenFrame = await page.evaluate(() => {
             const frameDoc = (document.getElementById("child-frame") as HTMLIFrameElement).contentDocument!;
             const frameAnim = frameDoc.getElementById("frame-anim")!.getAnimations()[0];
             return {
-              toastStylePresent: root.querySelector("style[data-ui-annotator-freeze]") !== null,
-              toastState: toastAnim?.playState,
               frameStylePresent: frameDoc.querySelector("style[data-ui-annotator-freeze]") !== null,
               frameState: frameAnim?.playState,
             };
           });
-          expect(frozen.toastStylePresent).toBe(true);
-          expect(frozen.toastState).toBe("paused");
-          expect(frozen.frameStylePresent).toBe(true);
-          expect(frozen.frameState).toBe("paused");
+          expect(frozenFrame.frameStylePresent).toBe(true);
+          expect(frozenFrame.frameState).toBe("paused");
 
           // Exit cleans up dynamic shadow-root and navigated iframe stylesheets and resumes animations.
           await page.keyboard.press("Escape");
           await page.waitForTimeout(80);
           const resumed = await page.evaluate(() => {
-            const toastHost = document.getElementById("dynamic-toast")!;
-            const root = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot(toastHost)!;
-            const toastAnim = root.getElementById("toast-anim")!.getAnimations()[0];
+            const getShadow = (window as unknown as { __shadowRoot: (el: Element) => ShadowRoot | null }).__shadowRoot;
+            const existingRoot = getShadow(document.getElementById("existing-host")!)!;
+            const existingAnim = existingRoot.getElementById("existing-anim")!.getAnimations()[0];
+            const toastRoot = getShadow(document.getElementById("dynamic-toast")!)!;
+            const toastAnim = toastRoot.getElementById("toast-anim")!.getAnimations()[0];
             const frameDoc = (document.getElementById("child-frame") as HTMLIFrameElement).contentDocument!;
             const frameAnim = frameDoc.getElementById("frame-anim")!.getAnimations()[0];
             return {
-              toastStylePresent: root.querySelector("style[data-ui-annotator-freeze]") !== null,
+              existingStylePresent: existingRoot.querySelector("style[data-ui-annotator-freeze]") !== null,
+              existingState: existingAnim?.playState,
+              toastStylePresent: toastRoot.querySelector("style[data-ui-annotator-freeze]") !== null,
               toastState: toastAnim?.playState,
               frameStylePresent: frameDoc.querySelector("style[data-ui-annotator-freeze]") !== null,
               frameState: frameAnim?.playState,
             };
           });
+          expect(resumed.existingStylePresent).toBe(false);
+          expect(resumed.existingState).toBe("running");
           expect(resumed.toastStylePresent).toBe(false);
           expect(resumed.toastState).toBe("running");
           expect(resumed.frameStylePresent).toBe(false);

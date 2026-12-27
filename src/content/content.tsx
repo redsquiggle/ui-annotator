@@ -150,13 +150,6 @@ type FrameEntry = { readonly doc: Document; readonly handler: (event: Event) => 
 type OutlineFrameEntry = { readonly doc: Document; readonly onScroll: () => void; readonly onResize: () => void };
 type CapturedNotePointer = { readonly pointerId: number; readonly button: HTMLButtonElement | null };
 
-type SavedShadowFocus = {
-  readonly element: HTMLElement;
-  readonly selectionStart?: number | null;
-  readonly selectionEnd?: number | null;
-  readonly selectionDirection?: "forward" | "backward" | "none" | null;
-};
-
 let pointer: { x: number; y: number } | undefined;
 let returnFocus: Element | null = null;
 let activeAutoPopover: HTMLElement | null = null;
@@ -166,7 +159,7 @@ let listenersAttached = false;
 let animationFreeze: AnimationFreeze | null = null;
 let hostDetachmentObserver: MutationObserver | null = null;
 let mountAncestors: Array<HTMLElement> = [];
-let lastShadowFocus: SavedShadowFocus | null = null;
+let lastShadowFocus: HTMLElement | null = null;
 const frameListeners = new Map<Window, FrameEntry>();
 const frameLoadElements = new Set<HTMLIFrameElement | HTMLFrameElement>();
 let escapeKeyUpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -716,38 +709,28 @@ const recordShadowFocus = () => {
   if (!registry.get(pickerAtom).selected) return;
   const active = shadow.activeElement;
   if (!(active instanceof HTMLElement) || !active.isConnected) return;
-  if (active instanceof HTMLTextAreaElement) {
-    lastShadowFocus = {
-      element: active,
-      selectionStart: active.selectionStart,
-      selectionEnd: active.selectionEnd,
-      selectionDirection: active.selectionDirection,
-    };
-    return;
-  }
-  lastShadowFocus = { element: active };
+  lastShadowFocus = active;
 };
 
 const restoreShadowFocus = () => {
   const saved = lastShadowFocus;
-  const savedEnabled = saved && !(saved.element as { disabled?: boolean }).disabled && saved.element.isConnected;
+  const savedEnabled = saved && !(saved as { disabled?: boolean }).disabled && saved.isConnected;
   const targetEl = savedEnabled
-    ? saved.element
+    ? saved
     : shadow.querySelector<HTMLElement>("textarea:not([disabled])");
   if (!targetEl) return;
+  // Read live selection from the retained textarea rather than caching stale select events.
+  const selection =
+    targetEl instanceof HTMLTextAreaElement
+      ? {
+          start: targetEl.selectionStart,
+          end: targetEl.selectionEnd,
+          direction: targetEl.selectionDirection,
+        }
+      : null;
   targetEl.focus({ preventScroll: true });
-  if (
-    saved &&
-    targetEl === saved.element &&
-    targetEl instanceof HTMLTextAreaElement &&
-    typeof saved.selectionStart === "number" &&
-    typeof saved.selectionEnd === "number"
-  ) {
-    targetEl.setSelectionRange(
-      saved.selectionStart,
-      saved.selectionEnd,
-      saved.selectionDirection ?? undefined,
-    );
+  if (targetEl instanceof HTMLTextAreaElement && selection) {
+    targetEl.setSelectionRange(selection.start, selection.end, selection.direction);
   }
 };
 
@@ -1199,6 +1182,8 @@ const handleCaptureEvent = (event: Event, offset: { x: number; y: number }) => {
 
   // Stop focus traps (document capture/bubble, window bubble) and dismiss-on-blur handlers.
   if (event.type === "focusin" || event.type === "focusout" || event.type === "blur") {
+    // Window capture stops composed focusin before shadow listeners run, so record it here first.
+    if (event.type === "focusin" && event.target === host) recordShadowFocus();
     stopEvent(event, false);
     return;
   }
@@ -1442,9 +1427,9 @@ if (!globalThis.uiAnnotatorInitialized) {
   style.textContent = `:host { all: initial; } ${css}`;
   const container = document.createElement("div");
   shadow.append(style, container);
-  for (const type of ["focusin", "input", "keyup", "mouseup", "select"] as const) {
-    shadow.addEventListener(type, recordShadowFocus);
-  }
+  // Intra-shadow focus moves do not cross the shadow boundary to window capture;
+  // cross-boundary focusin is recorded in handleCaptureEvent before stopEvent runs.
+  shadow.addEventListener("focusin", recordShadowFocus);
   document.documentElement.append(host);
   createRoot(container).render(
     <RegistryContext.Provider value={registry}>

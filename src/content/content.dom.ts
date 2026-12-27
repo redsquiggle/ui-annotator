@@ -717,6 +717,7 @@ export const probeAttribute = () => {
 };
 
 const FREEZE_STYLE_ATTR = "data-ui-annotator-freeze";
+const FREEZE_RESCAN_INTERVAL_MS = 100;
 
 const escapeTag = (tag: string) =>
   typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(tag) : tag;
@@ -749,6 +750,7 @@ export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
   const observers = new Map<Document | ShadowRoot, MutationObserver>();
   const frameLoadTargets = new Set<Element>();
   let resumed = false;
+  let rescanInterval: ReturnType<typeof setInterval> | undefined;
 
   const pauseRunningAnimations = (root: Document | ShadowRoot) => {
     let animations: ReadonlyArray<Animation>;
@@ -884,6 +886,12 @@ export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
   };
 
   freezeRoot(document);
+  if (typeof setInterval === "function") {
+    rescanInterval = setInterval(() => {
+      if (resumed) return;
+      rescanRoot(document, new Set());
+    }, FREEZE_RESCAN_INTERVAL_MS);
+  }
 
   return {
     refresh: () => {
@@ -893,6 +901,10 @@ export const freezeAnimations = (excludeHost: Element): AnimationFreeze => {
     resume: () => {
       if (resumed) return;
       resumed = true;
+      if (rescanInterval !== undefined) {
+        clearInterval(rescanInterval);
+        rescanInterval = undefined;
+      }
       for (const observer of observers.values()) {
         try {
           observer.disconnect();

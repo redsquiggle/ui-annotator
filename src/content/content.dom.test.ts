@@ -383,6 +383,20 @@ test("freezeAnimations discovers dynamically added shadow roots and reloaded sam
   const top = makeDocHelpers(topDoc);
   const excludeHost = makeFakeElement(topDoc, "ui-annotator");
   attachFakeShadow(topDoc, excludeHost);
+  const existingHost = makeFakeElement(topDoc, "existing-host");
+
+  const scheduledIntervals = new Map<number, () => void>();
+  const clearedIntervals: Array<number> = [];
+  let nextIntervalId = 1;
+  const fakeSetInterval = (cb: () => void) => {
+    const id = nextIntervalId++;
+    scheduledIntervals.set(id, cb);
+    return id;
+  };
+  const fakeClearInterval = (id: number) => {
+    clearedIntervals.push(id);
+    scheduledIntervals.delete(id);
+  };
 
   const loadListeners = new Map<string, Array<(event: Event) => void>>();
   const initialFrameDoc = makeFakeDoc();
@@ -407,6 +421,8 @@ test("freezeAnimations discovers dynamically added shadow roots and reloaded sam
       document: topDoc,
       MutationObserver: FakeMutationObserver,
       NodeFilter: { SHOW_ELEMENT: 1 },
+      setInterval: fakeSetInterval,
+      clearInterval: fakeClearInterval,
       chrome: { dom: { openOrClosedShadowRoot: (node: FakeNode) => node.shadow ?? null } },
     },
     async () => {
@@ -468,6 +484,26 @@ test("freezeAnimations discovers dynamically added shadow roots and reloaded sam
       expect(thirdFrameAnim.pauseCalls).toBe(1);
       expect(thirdFrame.appended).toHaveLength(1);
 
+      // Attach a shadow root with a running animation to an already connected host
+      // with NO addedNodes mutation and NO manual refresh() call; periodic scan discovers it.
+      const attachedShadow = attachFakeShadow(topDoc, existingHost);
+      const attachedInner = makeFakeElement(topDoc, "div", { shadowRoot: attachedShadow });
+      const attachedAnim = makeAnim(attachedInner, "running");
+      const attachedStyles: Array<FakeStyle> = [];
+      Object.assign(attachedShadow, {
+        append: (style: FakeStyle) => attachedStyles.push(style),
+        getAnimations: () => [attachedAnim],
+      });
+      expect(scheduledIntervals.size).toBe(1);
+      const [intervalId, runPeriodicScan] = Array.from(scheduledIntervals.entries())[0]!;
+      expect(attachedAnim.pauseCalls).toBe(0);
+      runPeriodicScan();
+
+      expect(attachedAnim.pauseCalls).toBe(1);
+      expect(attachedStyles).toHaveLength(1);
+      expect(attachedStyles[0]!.removed).toBe(false);
+      expect(observers.some((obs) => obs.target === attachedShadow)).toBe(true);
+
       // Additions targeting excludeHost are ignored.
       const excludeShadow = excludeHost.shadow!;
       docObserver.callback([{ addedNodes: [excludeHost] }]);
@@ -476,12 +512,31 @@ test("freezeAnimations discovers dynamically added shadow roots and reloaded sam
       freeze.resume();
       freeze.resume();
 
+      expect(clearedIntervals).toEqual([intervalId]);
+      expect(scheduledIntervals.size).toBe(0);
+
+      // Running the stale callback after resume() must not discover or pause new shadow roots.
+      const postResumeHost = makeFakeElement(topDoc, "post-resume-host");
+      const postResumeShadow = attachFakeShadow(topDoc, postResumeHost);
+      const postResumeInner = makeFakeElement(topDoc, "div", { shadowRoot: postResumeShadow });
+      const postResumeAnim = makeAnim(postResumeInner, "running");
+      const postResumeStyles: Array<FakeStyle> = [];
+      Object.assign(postResumeShadow, {
+        append: (style: FakeStyle) => postResumeStyles.push(style),
+        getAnimations: () => [postResumeAnim],
+      });
+      runPeriodicScan();
+      expect(postResumeAnim.pauseCalls).toBe(0);
+      expect(postResumeStyles).toHaveLength(0);
+
       expect(observers.every((obs) => obs.disconnected)).toBe(true);
       expect(loadListeners.get("load")?.length).toBe(0);
       expect(lateStyles[0]!.removed).toBe(true);
+      expect(attachedStyles[0]!.removed).toBe(true);
       expect(nextFrame.appended[0]!.removed).toBe(true);
       expect(thirdFrame.appended[0]!.removed).toBe(true);
       expect(lateAnim.playCalls).toBe(1);
+      expect(attachedAnim.playCalls).toBe(1);
       expect(nextFrameAnim.playCalls).toBe(1);
       expect(thirdFrameAnim.playCalls).toBe(1);
     },
