@@ -75,12 +75,16 @@ jobs:
             const role = process.env.OPENBAO_ROLE;
             const secretPath = process.env.OPENBAO_SECRET_PATH;
 
+            const cfAccessHeaders = {
+              "CF-Access-Client-Id": cfId,
+              "CF-Access-Client-Secret": cfSecret,
+            };
+
             const loginRes = await fetch(`${openbaoUrl}/v1/auth/cf-access/login`, {
               method: "POST",
               headers: {
                 "content-type": "application/json",
-                "CF-Access-Client-Id": cfId,
-                "CF-Access-Client-Secret": cfSecret,
+                ...cfAccessHeaders,
               },
               body: JSON.stringify({ role }),
             });
@@ -94,7 +98,10 @@ jobs:
             }
 
             const secretRes = await fetch(`${openbaoUrl}/v1/${secretPath}`, {
-              headers: { "X-Vault-Token": token },
+              headers: {
+                ...cfAccessHeaders,
+                "X-Vault-Token": token,
+              },
             });
             if (!secretRes.ok) {
               throw new Error(`OpenBao secret read failed with HTTP ${secretRes.status}`);

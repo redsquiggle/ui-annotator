@@ -248,7 +248,7 @@ const executeAndDecodeJson = <A>(options: {
       ),
     );
     if (response.status < 200 || response.status >= 300) {
-      const safeBody = redactSecrets(bodyText.slice(0, 500), options.secrets);
+      const safeBody = redactSecrets(bodyText, options.secrets).slice(0, 500);
       return yield* new ReleaseError({
         message: `${options.operation} returned HTTP ${response.status}${safeBody.length > 0 ? `: ${safeBody}` : ""}`,
       });
@@ -377,8 +377,43 @@ export const makeChromeWebStoreLayer = (options: {
 export const makeDefaultChromeWebStoreLayer = (credentials: ChromeWebStoreCredentials) =>
   makeChromeWebStoreLayer({ credentials }).pipe(Layer.provide(FetchHttpClient.layer));
 
-const primaryVersion = (revision: typeof ItemRevisionStatusSchema.Type | undefined): string | undefined =>
-  revision?.distributionChannels?.find((channel) => channel.crxVersion !== undefined)?.crxVersion;
+const revisionVersions = (revision: typeof ItemRevisionStatusSchema.Type | undefined): ReadonlyArray<string> =>
+  (revision?.distributionChannels ?? [])
+    .map((channel) => channel.crxVersion)
+    .filter((version): version is string => version !== undefined);
+
+const highestVersion = (versions: ReadonlyArray<string>): Effect.Effect<string | undefined, ReleaseError> =>
+  Effect.gen(function* () {
+    let highest: string | undefined;
+    for (const version of versions) {
+      if (highest === undefined) {
+        yield* parseChromeVersion(version).pipe(
+          Effect.mapError((error) => new ReleaseError({ message: error.message })),
+        );
+        highest = version;
+        continue;
+      }
+      const cmp = yield* compareChromeVersions(version, highest).pipe(
+        Effect.mapError((error) => new ReleaseError({ message: error.message })),
+      );
+      if (cmp > 0) highest = version;
+    }
+    return highest;
+  });
+
+const containsVersion = (
+  versions: ReadonlyArray<string>,
+  candidate: string,
+): Effect.Effect<boolean, ReleaseError> =>
+  Effect.gen(function* () {
+    for (const version of versions) {
+      const cmp = yield* compareChromeVersions(candidate, version).pipe(
+        Effect.mapError((error) => new ReleaseError({ message: error.message })),
+      );
+      if (cmp === 0) return true;
+    }
+    return false;
+  });
 
 const buildSummary = (
   outcome: ReleaseOutcome,
@@ -464,30 +499,21 @@ export const runLiveRelease = (options: {
     const client = yield* ChromeWebStoreClient;
     const status = yield* client.fetchStatus();
     const submittedState = status.submittedItemRevisionStatus?.state;
-    const submittedVersion = primaryVersion(status.submittedItemRevisionStatus);
+    const submittedVersions = revisionVersions(status.submittedItemRevisionStatus);
     const publishedState = status.publishedItemRevisionStatus?.state;
-    const publishedVersion = primaryVersion(status.publishedItemRevisionStatus);
+    const publishedVersions = revisionVersions(status.publishedItemRevisionStatus);
 
     const candidateVersion = options.archive.version;
 
     // Exact-version idempotency first so retries recover cleanly without re-uploading.
     if (
-      submittedVersion !== undefined &&
-      (yield* compareChromeVersions(candidateVersion, submittedVersion).pipe(
-        Effect.mapError((error) => new ReleaseError({ message: error.message })),
-      )) === 0 &&
-      (submittedState === "PENDING_REVIEW" || submittedState === "STAGED")
+      (submittedState === "PENDING_REVIEW" || submittedState === "STAGED") &&
+      (yield* containsVersion(submittedVersions, candidateVersion))
     ) {
       return buildSummary("already_submitted", submittedState, options.archive);
     }
 
-    if (
-      publishedVersion !== undefined &&
-      (yield* compareChromeVersions(candidateVersion, publishedVersion).pipe(
-        Effect.mapError((error) => new ReleaseError({ message: error.message })),
-      )) === 0 &&
-      publishedState === "PUBLISHED"
-    ) {
+    if (publishedState === "PUBLISHED" && (yield* containsVersion(publishedVersions, candidateVersion))) {
       return buildSummary("already_published", "PUBLISHED", options.archive);
     }
 
@@ -499,15 +525,18 @@ export const runLiveRelease = (options: {
 
     // Refuse to overwrite an active review for a different version.
     if (submittedState === "PENDING_REVIEW") {
+      const activeVersions = submittedVersions.length > 0 ? submittedVersions.join(", ") : "unknown";
       return yield* new ReleaseError({
-        message: `Cannot submit version ${candidateVersion}: version ${submittedVersion ?? "unknown"} is already PENDING_REVIEW`,
+        message: `Cannot submit version ${candidateVersion}: version ${activeVersions} is already PENDING_REVIEW`,
       });
     }
 
-    // Enforce strictly increasing versions relative to all remote revisions.
+    // Enforce strictly increasing versions relative to all remote revisions and channels.
+    const highestPublished = yield* highestVersion(publishedVersions);
+    const highestSubmitted = yield* highestVersion(submittedVersions);
     for (const [label, remoteVersion] of [
-      ["published", publishedVersion],
-      ["submitted", submittedVersion],
+      ["published", highestPublished],
+      ["submitted", highestSubmitted],
     ] as const) {
       if (remoteVersion === undefined) continue;
       const cmp = yield* compareChromeVersions(candidateVersion, remoteVersion).pipe(

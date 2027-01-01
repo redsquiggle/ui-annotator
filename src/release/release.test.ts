@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
+
 import { expect, test } from "bun:test";
 
 import { Effect, Exit, Layer, Redacted } from "effect";
@@ -425,4 +428,202 @@ test("runLiveRelease polls async upload until SUCCEEDED and fails on FAILED or t
     }).pipe(Effect.provide(timeoutLayer)),
   );
   expect(timeoutExit._tag).toBe("Failure");
+});
+
+test("makeChromeWebStoreLayer redacts secrets straddling the 500-character HTTP error cutoff", async () => {
+  const secretToken = "REFRESH_TOKEN_BOUNDARY_SECRET_XYZ";
+  const credentials: ChromeWebStoreCredentials = {
+    clientId: Redacted.make("test-client-id"),
+    clientSecret: Redacted.make("test-client-secret"),
+    refreshToken: Redacted.make(secretToken),
+  };
+  const recorded: Array<RecordedRequest> = [];
+  const layer = makeChromeWebStoreLayer({ credentials }).pipe(
+    Layer.provide(
+      makeFakeHttpLayer(
+        () => ({
+          status: 500,
+          body: `${"x".repeat(490)}${secretToken}`,
+        }),
+        recorded,
+      ),
+    ),
+  );
+  const exit = await Effect.runPromiseExit(
+    runLiveRelease({ archive: makeArchive(), zipBytes: new Uint8Array([1]) }).pipe(Effect.provide(layer)),
+  );
+  expect(Exit.isFailure(exit)).toBe(true);
+  if (Exit.isFailure(exit)) {
+    const message = String(exit.cause);
+    expect(message).not.toContain(secretToken);
+    expect(message).not.toContain(secretToken.slice(0, 10));
+  }
+});
+
+test("runLiveRelease checks all distributionChannels regardless of order", async () => {
+  const versionOrders = [
+    [{ crxVersion: "0.2.0.29" }, { crxVersion: "0.2.0.31" }],
+    [{ crxVersion: "0.2.0.31" }, { crxVersion: "0.2.0.29" }],
+  ] as const;
+
+  for (const channels of versionOrders) {
+    const publishedDowngradeCalls: Array<string> = [];
+    const publishedDowngradeLayer = makeMockClientLayer({
+      calls: publishedDowngradeCalls,
+      statuses: [{ publishedItemRevisionStatus: { state: "PUBLISHED", distributionChannels: channels } }],
+    });
+    const publishedDowngradeExit = await Effect.runPromiseExit(
+      runLiveRelease({ archive: makeArchive({ version: "0.2.0.30" }), zipBytes: new Uint8Array([1]) }).pipe(
+        Effect.provide(publishedDowngradeLayer),
+      ),
+    );
+    expect(publishedDowngradeExit._tag).toBe("Failure");
+    expect(publishedDowngradeCalls).toEqual(["fetchStatus"]);
+
+    const submittedDowngradeCalls: Array<string> = [];
+    const submittedDowngradeLayer = makeMockClientLayer({
+      calls: submittedDowngradeCalls,
+      statuses: [{ submittedItemRevisionStatus: { state: "STAGED", distributionChannels: channels } }],
+    });
+    const submittedDowngradeExit = await Effect.runPromiseExit(
+      runLiveRelease({ archive: makeArchive({ version: "0.2.0.30" }), zipBytes: new Uint8Array([1]) }).pipe(
+        Effect.provide(submittedDowngradeLayer),
+      ),
+    );
+    expect(submittedDowngradeExit._tag).toBe("Failure");
+    expect(submittedDowngradeCalls).toEqual(["fetchStatus"]);
+
+    const pendingExit = await Effect.runPromiseExit(
+      runLiveRelease({ archive: makeArchive({ version: "0.2.0.30" }), zipBytes: new Uint8Array([1]) }).pipe(
+        Effect.provide(
+          makeMockClientLayer({
+            statuses: [{ submittedItemRevisionStatus: { state: "PENDING_REVIEW", distributionChannels: channels } }],
+          }),
+        ),
+      ),
+    );
+    expect(Exit.isFailure(pendingExit)).toBe(true);
+    if (Exit.isFailure(pendingExit)) {
+      const message = String(pendingExit.cause);
+      expect(message).toContain("0.2.0.29");
+      expect(message).toContain("0.2.0.31");
+    }
+  }
+
+  const exactMatchOrders = [
+    [{ crxVersion: "0.2.0.29" }, { crxVersion: "0.2.0.30" }],
+    [{ crxVersion: "0.2.0.30" }, { crxVersion: "0.2.0.29" }],
+  ] as const;
+
+  for (const channels of exactMatchOrders) {
+    const published = await Effect.runPromise(
+      runLiveRelease({ archive: makeArchive({ version: "0.2.0.30" }), zipBytes: new Uint8Array([1]) }).pipe(
+        Effect.provide(
+          makeMockClientLayer({
+            statuses: [{ publishedItemRevisionStatus: { state: "PUBLISHED", distributionChannels: channels } }],
+          }),
+        ),
+      ),
+    );
+    expect(published.outcome).toBe("already_published");
+
+    for (const state of ["PENDING_REVIEW", "STAGED"] as const) {
+      const submitted = await Effect.runPromise(
+        runLiveRelease({ archive: makeArchive({ version: "0.2.0.30" }), zipBytes: new Uint8Array([1]) }).pipe(
+          Effect.provide(
+            makeMockClientLayer({
+              statuses: [{ submittedItemRevisionStatus: { state, distributionChannels: channels } }],
+            }),
+          ),
+        ),
+      );
+      expect(submitted.outcome).toBe("already_submitted");
+      expect(submitted.state).toBe(state);
+    }
+  }
+});
+
+test("release workflow sends CF-Access headers on both OpenBao login and KV read", async () => {
+  const workflowPath = resolve(import.meta.dir, "../../.forgejo/workflows/release.yml");
+  const workflow = await readFile(workflowPath, "utf8");
+  const marker = "bun -e '";
+  const start = workflow.indexOf(marker);
+  expect(start).toBeGreaterThan(-1);
+  const scriptStart = start + marker.length;
+  const end = workflow.indexOf("\n          '\n", scriptStart);
+  expect(end).toBeGreaterThan(scriptStart);
+  const inlineScript = workflow.slice(scriptStart, end);
+
+  const harness = `
+    const calls = [];
+    globalThis.fetch = async (url, init = {}) => {
+      calls.push({ url: String(url), method: init.method ?? "GET", headers: init.headers ?? {} });
+      if (String(url).endsWith("/v1/auth/cf-access/login")) {
+        return new Response(JSON.stringify({ auth: { client_token: "vault-tok-123" } }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            data: {
+              GOOGLE_OAUTH_CLIENT_ID: "cid",
+              GOOGLE_OAUTH_CLIENT_SECRET: "csec",
+              GOOGLE_OAUTH_REFRESH_TOKEN: "rtok",
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    };
+    const origSpawn = Bun.spawn;
+    Bun.spawn = () => ({
+      stdout: new Response(JSON.stringify({ outcome: "submitted" })).body,
+      exited: Promise.resolve(0),
+    });
+    Bun.write = async () => 0;
+    try {
+      ${inlineScript}
+      process.stdout.write("\\n");
+      console.log(JSON.stringify(calls));
+    } finally {
+      Bun.spawn = origSpawn;
+    }
+  `;
+
+  const proc = Bun.spawn(["bun", "-e", harness], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      OPENBAO_URL: "https://bao.squiggle.red",
+      CF_ACCESS_CLIENT_ID: "test-cf-id.access",
+      OPENBAO_CF_ACCESS_CLIENT_SECRET: "test-cf-secret",
+      OPENBAO_ROLE: "squiggle-red-ci",
+      OPENBAO_SECRET_PATH: "secret/data/squiggle-red/prod/ui-annotator",
+      DIGEST_FILE: "/tmp/unused.sha256",
+      SUMMARY_FILE: "/tmp/unused.json",
+    },
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  expect(stderr).toBe("");
+  expect(exitCode).toBe(0);
+  const calls = JSON.parse(stdout.trim().split("\n").at(-1)!) as Array<{
+    readonly url: string;
+    readonly method: string;
+    readonly headers: Record<string, string>;
+  }>;
+  expect(calls).toHaveLength(2);
+  expect(calls[0]!.url).toBe("https://bao.squiggle.red/v1/auth/cf-access/login");
+  expect(calls[0]!.method).toBe("POST");
+  expect(calls[0]!.headers["CF-Access-Client-Id"]).toBe("test-cf-id.access");
+  expect(calls[0]!.headers["CF-Access-Client-Secret"]).toBe("test-cf-secret");
+
+  expect(calls[1]!.url).toBe("https://bao.squiggle.red/v1/secret/data/squiggle-red/prod/ui-annotator");
+  expect(calls[1]!.method).toBe("GET");
+  expect(calls[1]!.headers["CF-Access-Client-Id"]).toBe("test-cf-id.access");
+  expect(calls[1]!.headers["CF-Access-Client-Secret"]).toBe("test-cf-secret");
+  expect(calls[1]!.headers["X-Vault-Token"]).toBe("vault-tok-123");
 });

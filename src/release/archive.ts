@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, posix, relative, resolve, sep } from "node:path";
-import { deflateRawSync, inflateRawSync } from "node:zlib";
+import { deflateRawSync, inflateRawSync, inflateSync } from "node:zlib";
 
 import { Effect, Schema } from "effect";
 
@@ -125,28 +125,24 @@ export const deriveChromeVersion = (options: {
 
 const normalizeEntryPath = (rawPath: string): string => rawPath.split(sep).join("/").replace(/^\.\//, "");
 
-/** Returns true for files that must never ship in the Chrome Web Store archive. */
-export const isExcludedArchivePath = (rawPath: string): boolean => {
-  const normalized = normalizeEntryPath(rawPath);
-  if (normalized === "icons/icon.svg") return true;
-  const parts = normalized.split("/");
-  const base = parts[parts.length - 1] ?? "";
-  const lower = base.toLowerCase();
-  if (lower === ".ds_store" || lower === "thumbs.db") return true;
-  if (lower === ".env" || lower.startsWith(".env.")) return true;
-  if (lower.endsWith(".map")) return true;
-  if (
-    lower.endsWith(".pem") ||
-    lower.endsWith(".key") ||
-    lower.endsWith(".p12") ||
-    lower.endsWith(".pfx") ||
-    lower.endsWith(".secret") ||
-    lower === "credentials.json"
-  ) {
-    return true;
-  }
-  return false;
-};
+const ALLOWED_EXACT_ARCHIVE_PATHS = new Set<string>([
+  "manifest.json",
+  "background.js",
+  "content.js",
+  "popup.js",
+  "offscreen.js",
+  "src/popup/popup.html",
+  "src/offscreen/offscreen.html",
+  ...REQUIRED_ICON_SIZES.map((size) => `icons/icon-${size}.png`),
+]);
+
+const ALLOWED_ARCHIVE_PATTERNS: ReadonlyArray<RegExp> = [
+  /^chunks\/[^/]+\.js$/,
+  /^assets\/[^/]+\.css$/,
+];
+
+const isEnvFilename = (lower: string): boolean =>
+  lower === ".env" || lower.startsWith(".env.") || lower.endsWith(".env");
 
 const isUnsafeArchivePath = (rawPath: string): boolean => {
   if (rawPath.length === 0) return true;
@@ -154,6 +150,47 @@ const isUnsafeArchivePath = (rawPath: string): boolean => {
   if (posix.isAbsolute(rawPath)) return true;
   const segments = rawPath.split("/");
   return segments.some((seg) => seg === "" || seg === "." || seg === "..");
+};
+
+/** Returns true for files that must never ship in the Chrome Web Store archive. */
+export const isExcludedArchivePath = (rawPath: string): boolean => {
+  const normalized = normalizeEntryPath(rawPath);
+  if (normalized === "icons/icon.svg") return true;
+  const parts = normalized.split("/");
+  if (parts.some((part) => isEnvFilename(part.toLowerCase()))) return true;
+  const base = parts[parts.length - 1] ?? "";
+  const lower = base.toLowerCase();
+  if (lower === ".ds_store" || lower === "thumbs.db") return true;
+  if (lower.endsWith(".map")) return true;
+  if (lower.includes("client_secret")) return true;
+  if (/^id_(rsa|dsa|ecdsa|ed25519)(\.|$)/.test(lower)) return true;
+  if (
+    lower.endsWith(".pem") ||
+    lower.endsWith(".key") ||
+    lower.endsWith(".p12") ||
+    lower.endsWith(".pfx") ||
+    lower.endsWith(".crt") ||
+    lower.endsWith(".csr") ||
+    lower.endsWith(".jks") ||
+    lower.endsWith(".keystore") ||
+    lower.endsWith(".secret") ||
+    lower.endsWith(".secrets") ||
+    lower === "credentials.json" ||
+    lower === "secrets.json" ||
+    lower === "secret.json" ||
+    lower === "token.json"
+  ) {
+    return true;
+  }
+  return false;
+};
+
+/** Returns true only for expected build outputs and approved public assets. */
+export const isAllowedArchivePath = (rawPath: string): boolean => {
+  const normalized = normalizeEntryPath(rawPath);
+  if (isUnsafeArchivePath(normalized) || isExcludedArchivePath(normalized)) return false;
+  if (ALLOWED_EXACT_ARCHIVE_PATHS.has(normalized)) return true;
+  return ALLOWED_ARCHIVE_PATTERNS.some((pattern) => pattern.test(normalized));
 };
 
 const CRC32_TABLE = (() => {
@@ -407,8 +444,193 @@ export const computeNormalizedBundleSha256 = (
     return hash.digest("hex");
   });
 
-const hasPngMagic = (data: Uint8Array): boolean =>
-  data.length >= PNG_MAGIC.length && PNG_MAGIC.every((byte, index) => data[index] === byte);
+const VALID_PNG_BIT_DEPTHS: Readonly<Record<number, ReadonlySet<number>>> = {
+  0: new Set([1, 2, 4, 8, 16]),
+  2: new Set([8, 16]),
+  3: new Set([1, 2, 4, 8]),
+  4: new Set([8, 16]),
+  6: new Set([8, 16]),
+};
+
+const PNG_CHANNELS: Readonly<Record<number, number>> = {
+  0: 1,
+  2: 3,
+  3: 1,
+  4: 2,
+  6: 4,
+};
+
+const ADAM7_X_START = [0, 4, 0, 2, 0, 1, 0] as const;
+const ADAM7_X_STEP = [8, 8, 4, 4, 2, 2, 1] as const;
+const ADAM7_Y_START = [0, 0, 4, 0, 2, 0, 1] as const;
+const ADAM7_Y_STEP = [8, 8, 8, 4, 4, 2, 2] as const;
+
+const expectedPngImageDataLength = (
+  width: number,
+  height: number,
+  bitDepth: number,
+  colorType: number,
+  interlace: number,
+): number => {
+  const channels = PNG_CHANNELS[colorType]!;
+  const bitsPerPixel = channels * bitDepth;
+  if (interlace === 0) {
+    return height * (1 + Math.ceil((width * bitsPerPixel) / 8));
+  }
+  let total = 0;
+  for (let pass = 0; pass < 7; pass += 1) {
+    const passWidth = Math.ceil((width - ADAM7_X_START[pass]!) / ADAM7_X_STEP[pass]!);
+    const passHeight = Math.ceil((height - ADAM7_Y_START[pass]!) / ADAM7_Y_STEP[pass]!);
+    if (passWidth > 0 && passHeight > 0) {
+      total += passHeight * (1 + Math.ceil((passWidth * bitsPerPixel) / 8));
+    }
+  }
+  return total;
+};
+
+const isAsciiLetter = (byte: number): boolean =>
+  (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+
+const validatePngIcon = (
+  data: Uint8Array,
+  expectedSize: number,
+  iconPath: string,
+): Effect.Effect<void, ArchiveError> =>
+  Effect.gen(function* () {
+    if (data.length < PNG_MAGIC.length + 12 || !PNG_MAGIC.every((byte, index) => data[index] === byte)) {
+      return yield* new ArchiveError({ message: `Icon "${iconPath}" is not a valid PNG file` });
+    }
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let offset = PNG_MAGIC.length;
+    let sawIhdr = false;
+    let sawIend = false;
+    let ihdr:
+      | {
+          readonly width: number;
+          readonly height: number;
+          readonly bitDepth: number;
+          readonly colorType: number;
+          readonly interlace: number;
+        }
+      | undefined;
+    const idatChunks: Array<Uint8Array> = [];
+
+    while (offset < data.length) {
+      if (offset + 12 > data.length) {
+        return yield* new ArchiveError({ message: `Icon "${iconPath}" has a truncated PNG chunk header` });
+      }
+      const chunkLength = view.getUint32(offset, false);
+      const chunkEnd = offset + 12 + chunkLength;
+      if (chunkLength > 0x7fffffff || chunkEnd > data.length) {
+        return yield* new ArchiveError({ message: `Icon "${iconPath}" has a truncated PNG chunk payload` });
+      }
+      const typeBytes = data.subarray(offset + 4, offset + 8);
+      if (!typeBytes.every(isAsciiLetter)) {
+        return yield* new ArchiveError({ message: `Icon "${iconPath}" has an invalid PNG chunk type` });
+      }
+      const chunkType = String.fromCharCode(typeBytes[0]!, typeBytes[1]!, typeBytes[2]!, typeBytes[3]!);
+      const chunkDataStart = offset + 8;
+      const chunkDataEnd = chunkDataStart + chunkLength;
+      const expectedCrc = view.getUint32(chunkDataEnd, false);
+      const actualCrc = crc32(data.subarray(offset + 4, chunkDataEnd));
+      if (actualCrc !== expectedCrc) {
+        return yield* new ArchiveError({
+          message: `Icon "${iconPath}" has a corrupted CRC-32 checksum in PNG chunk "${chunkType}"`,
+        });
+      }
+
+      if (!sawIhdr) {
+        if (chunkType !== "IHDR" || chunkLength !== 13) {
+          return yield* new ArchiveError({ message: `Icon "${iconPath}" is missing a valid leading PNG IHDR chunk` });
+        }
+        const width = view.getUint32(chunkDataStart, false);
+        const height = view.getUint32(chunkDataStart + 4, false);
+        const bitDepth = data[chunkDataStart + 8]!;
+        const colorType = data[chunkDataStart + 9]!;
+        const compression = data[chunkDataStart + 10]!;
+        const filter = data[chunkDataStart + 11]!;
+        const interlace = data[chunkDataStart + 12]!;
+
+        if (width === 0 || height === 0) {
+          return yield* new ArchiveError({ message: `Icon "${iconPath}" has invalid zero PNG dimensions` });
+        }
+        if (width !== expectedSize || height !== expectedSize) {
+          return yield* new ArchiveError({
+            message: `Icon "${iconPath}" dimensions ${width}x${height} do not match manifest size ${expectedSize}x${expectedSize}`,
+          });
+        }
+        const allowedBitDepths = VALID_PNG_BIT_DEPTHS[colorType];
+        if (!allowedBitDepths || !allowedBitDepths.has(bitDepth)) {
+          return yield* new ArchiveError({
+            message: `Icon "${iconPath}" has invalid PNG colorType/bitDepth (${colorType}/${bitDepth})`,
+          });
+        }
+        if (compression !== 0 || filter !== 0 || (interlace !== 0 && interlace !== 1)) {
+          return yield* new ArchiveError({
+            message: `Icon "${iconPath}" has unsupported PNG compression/filter/interlace settings`,
+          });
+        }
+        sawIhdr = true;
+        ihdr = { width, height, bitDepth, colorType, interlace };
+      } else if (chunkType === "IHDR") {
+        return yield* new ArchiveError({ message: `Icon "${iconPath}" contains duplicate PNG IHDR chunks` });
+      } else if (chunkType === "IDAT") {
+        idatChunks.push(data.subarray(chunkDataStart, chunkDataEnd));
+      } else if (chunkType === "IEND") {
+        if (chunkLength !== 0) {
+          return yield* new ArchiveError({ message: `Icon "${iconPath}" has a non-empty PNG IEND chunk` });
+        }
+        if (chunkEnd !== data.length) {
+          return yield* new ArchiveError({ message: `Icon "${iconPath}" has trailing data after PNG IEND chunk` });
+        }
+        sawIend = true;
+        break;
+      }
+
+      offset = chunkEnd;
+    }
+
+    if (!sawIhdr || !ihdr) {
+      return yield* new ArchiveError({ message: `Icon "${iconPath}" is missing a PNG IHDR chunk` });
+    }
+    if (!sawIend) {
+      return yield* new ArchiveError({ message: `Icon "${iconPath}" is missing a PNG IEND terminator chunk` });
+    }
+    if (idatChunks.length === 0) {
+      return yield* new ArchiveError({ message: `Icon "${iconPath}" is missing PNG IDAT image data` });
+    }
+
+    const totalIdatLength = idatChunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    if (totalIdatLength === 0) {
+      return yield* new ArchiveError({ message: `Icon "${iconPath}" has empty PNG IDAT image data` });
+    }
+    const idat = new Uint8Array(totalIdatLength);
+    let cursor = 0;
+    for (const chunk of idatChunks) {
+      idat.set(chunk, cursor);
+      cursor += chunk.length;
+    }
+
+    const expectedBytes = expectedPngImageDataLength(
+      ihdr.width,
+      ihdr.height,
+      ihdr.bitDepth,
+      ihdr.colorType,
+      ihdr.interlace,
+    );
+    const inflated = yield* Effect.try({
+      try: () => new Uint8Array(inflateSync(idat, { maxOutputLength: expectedBytes })),
+      catch: (cause) =>
+        new ArchiveError({
+          message: `Icon "${iconPath}" has corrupted PNG IDAT data: ${cause instanceof Error ? cause.message : String(cause)}`,
+        }),
+    });
+    if (inflated.length !== expectedBytes) {
+      return yield* new ArchiveError({
+        message: `Icon "${iconPath}" decoded PNG image length ${inflated.length} does not match expected ${expectedBytes}`,
+      });
+    }
+  });
 
 const parseJsonObject = (bytes: Uint8Array, label: string): Effect.Effect<Record<string, unknown>, ArchiveError> =>
   Effect.gen(function* () {
@@ -439,6 +661,9 @@ export const validateArchive = (
       }
       if (isExcludedArchivePath(entry.path)) {
         return yield* new ArchiveError({ message: `Archive contains forbidden file "${entry.path}"` });
+      }
+      if (!isAllowedArchivePath(entry.path)) {
+        return yield* new ArchiveError({ message: `Archive contains unexpected file "${entry.path}"` });
       }
       if (entryMap.has(entry.path)) {
         return yield* new ArchiveError({ message: `Archive contains duplicate entry "${entry.path}"` });
@@ -481,9 +706,10 @@ export const validateArchive = (
       if (!iconBytes || iconBytes.length === 0) {
         return yield* new ArchiveError({ message: `Archive is missing icon file "${iconPath}"` });
       }
-      if (!iconPath.toLowerCase().endsWith(".png") || !hasPngMagic(iconBytes)) {
+      if (!iconPath.toLowerCase().endsWith(".png")) {
         return yield* new ArchiveError({ message: `Icon "${iconPath}" is not a valid PNG file` });
       }
+      yield* validatePngIcon(iconBytes, Number(size), iconPath);
     }
 
     for (const entrypoint of REQUIRED_ENTRYPOINTS) {
@@ -582,7 +808,7 @@ export const packageDistDirectory = (options: {
           message: `Failed to list files in "${options.distDir}": ${cause instanceof Error ? cause.message : String(cause)}`,
         }),
     });
-    const includedPaths = filePaths.filter((entryPath) => !isExcludedArchivePath(entryPath)).sort();
+    const includedPaths = filePaths.filter((entryPath) => isAllowedArchivePath(entryPath)).sort();
     const entries: Array<ZipEntry> = [];
     for (const entryPath of includedPaths) {
       const data = yield* Effect.tryPromise({
