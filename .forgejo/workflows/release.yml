@@ -1,0 +1,145 @@
+name: Release Chrome Web Store
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ui-annotator-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: sh
+
+env:
+  CI: "true"
+
+jobs:
+  release:
+    if: vars.DEPLOY_ENABLED == 'true'
+    runs-on: isolated-linux
+    timeout-minutes: 15
+    steps:
+      - name: Check out full main history
+        run: |
+          set -eu
+          git init .
+          git remote add origin "$FORGEJO_SERVER_URL/$FORGEJO_REPOSITORY.git"
+          git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git checkout --detach "$FORGEJO_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = "false"
+      - run: bun install --frozen-lockfile
+      - run: bun run check
+      - run: bun run lint
+      - run: bun run test
+      - name: Release to Chrome Web Store
+        env:
+          CF_ACCESS_CLIENT_ID: "44314ebd6c967f40e0ae32c446beb829.access"
+          OPENBAO_CF_ACCESS_CLIENT_SECRET: ${{ secrets.OPENBAO_CF_ACCESS_CLIENT_SECRET }}
+          OPENBAO_URL: "https://bao.squiggle.red"
+          OPENBAO_ROLE: "squiggle-red-ci"
+          OPENBAO_SECRET_PATH: "secret/data/squiggle-red/prod/ui-annotator"
+          DIGEST_REF: "refs/ci/deployed-chrome-web-store"
+        run: |
+          set -eu
+          if [ -z "${OPENBAO_CF_ACCESS_CLIENT_SECRET:-}" ]; then
+            echo "Missing Forgejo secret OPENBAO_CF_ACCESS_CLIENT_SECRET" >&2
+            exit 1
+          fi
+
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+          DIGEST_FILE="$WORK_DIR/normalized-bundle.sha256"
+          SUMMARY_FILE="$WORK_DIR/summary.json"
+          PREV_DIGEST=""
+
+          set +e
+          git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" ls-remote --exit-code origin "$DIGEST_REF" >/dev/null 2>&1
+          LS_RC=$?
+          set -e
+          if [ "$LS_RC" -eq 0 ]; then
+            git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" fetch --no-tags origin "$DIGEST_REF"
+            PREV_DIGEST="$(git show FETCH_HEAD:normalized-bundle.sha256 | tr -d '[:space:]')"
+          elif [ "$LS_RC" -ne 2 ]; then
+            echo "Failed to query $DIGEST_REF (exit $LS_RC)" >&2
+            exit "$LS_RC"
+          fi
+
+          PREV_DIGEST="$PREV_DIGEST" DIGEST_FILE="$DIGEST_FILE" SUMMARY_FILE="$SUMMARY_FILE" bun -e '
+            const openbaoUrl = process.env.OPENBAO_URL.replace(/\/+$/, "");
+            const cfId = process.env.CF_ACCESS_CLIENT_ID;
+            const cfSecret = process.env.OPENBAO_CF_ACCESS_CLIENT_SECRET;
+            const role = process.env.OPENBAO_ROLE;
+            const secretPath = process.env.OPENBAO_SECRET_PATH;
+
+            const loginRes = await fetch(`${openbaoUrl}/v1/auth/cf-access/login`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "CF-Access-Client-Id": cfId,
+                "CF-Access-Client-Secret": cfSecret,
+              },
+              body: JSON.stringify({ role }),
+            });
+            if (!loginRes.ok) {
+              throw new Error(`OpenBao login failed with HTTP ${loginRes.status}`);
+            }
+            const loginJson = await loginRes.json();
+            const token = loginJson?.auth?.client_token;
+            if (typeof token !== "string" || token.length === 0) {
+              throw new Error("OpenBao login response missing client_token");
+            }
+
+            const secretRes = await fetch(`${openbaoUrl}/v1/${secretPath}`, {
+              headers: { "X-Vault-Token": token },
+            });
+            if (!secretRes.ok) {
+              throw new Error(`OpenBao secret read failed with HTTP ${secretRes.status}`);
+            }
+            const secretJson = await secretRes.json();
+            const data = secretJson?.data?.data;
+            const clientId = data?.GOOGLE_OAUTH_CLIENT_ID;
+            const clientSecret = data?.GOOGLE_OAUTH_CLIENT_SECRET;
+            const refreshToken = data?.GOOGLE_OAUTH_REFRESH_TOKEN;
+            if (!clientId || !clientSecret || !refreshToken) {
+              throw new Error("OpenBao secret is missing GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, or GOOGLE_OAUTH_REFRESH_TOKEN");
+            }
+
+            const args = ["run", "release", "--", "--digest-file", process.env.DIGEST_FILE];
+            if (process.env.PREV_DIGEST) {
+              args.push("--previous-digest", process.env.PREV_DIGEST);
+            }
+
+            const child = Bun.spawn(["bun", ...args], {
+              stdout: "pipe",
+              stderr: "inherit",
+              env: {
+                ...process.env,
+                CHROME_WEB_STORE_CLIENT_ID: String(clientId),
+                CHROME_WEB_STORE_CLIENT_SECRET: String(clientSecret),
+                CHROME_WEB_STORE_REFRESH_TOKEN: String(refreshToken),
+              },
+            });
+            const stdout = await new Response(child.stdout).text();
+            const exitCode = await child.exited;
+            process.stdout.write(stdout);
+            if (exitCode !== 0) process.exit(exitCode);
+            await Bun.write(process.env.SUMMARY_FILE, stdout);
+          '
+
+          OUTCOME="$(bun -e 'const s = JSON.parse(await Bun.file(process.argv[1]).text()); console.log(s.outcome ?? "");' "$SUMMARY_FILE")"
+          case "$OUTCOME" in
+            submitted|already_submitted|already_published)
+              BLOB_SHA="$(git hash-object -w "$DIGEST_FILE")"
+              TREE_SHA="$(printf '100644 blob %s\tnormalized-bundle.sha256\n' "$BLOB_SHA" | git mktree)"
+              COMMIT_SHA="$(git -c user.name='ui-annotator-ci' -c user.email='ci@squiggle.red' commit-tree "$TREE_SHA" -m 'ci: record deployed Chrome Web Store bundle digest')"
+              git -c http.extraHeader="Authorization: token $FORGEJO_TOKEN" push --force origin "$COMMIT_SHA:$DIGEST_REF"
+              echo "Updated $DIGEST_REF after outcome=$OUTCOME"
+              ;;
+            *)
+              echo "Leaving $DIGEST_REF unchanged for outcome=$OUTCOME"
+              ;;
+          esac

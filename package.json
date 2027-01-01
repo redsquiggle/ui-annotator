@@ -14,6 +14,8 @@
     "build": "bun run build:extension",
     "build:extension": "vite build -c vite.popup.config.ts && vite build -c vite.content.config.ts",
     "package": "bun run build && rm -f ui-annotator.zip && (cd dist && zip -qr ../ui-annotator.zip . -x icons/icon.svg)",
+    "release:dry-run": "bun run src/release/release.cli.ts --dry-run",
+    "release": "bun run src/release/release.cli.ts",
     "storybook": "storybook dev -p 6007",
     "check": "tsc",
     "lint": "oxlint",
